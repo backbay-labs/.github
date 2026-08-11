@@ -4,4 +4,3 @@ We are interested in agent swarms, decentralized software, runtime control, secu
 
 We make autonomous systems more reliable, governable, and real.
 
-More soon.
