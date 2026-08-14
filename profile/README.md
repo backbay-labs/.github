@@ -23,7 +23,7 @@ events.
 Ships as a Rust crate, TypeScript SDK, Python package, Go module, CLI, macOS and Linux desktop
 agents, and an enterprise control plane. Plugins for **Claude Code**, **Cursor**, and **OpenClaw**.
 
-### [Chio](https://github.com/backbay-labs/chio) — the clearinghouse for cognition
+### [Chio](https://github.com/backbay-labs/chio) — the clearinghouse for agentic commerce
 
 [![stars](https://img.shields.io/github/stars/backbay-labs/chio?style=flat-square&label=stars)](https://github.com/backbay-labs/chio/stargazers)
 
