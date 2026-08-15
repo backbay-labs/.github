@@ -163,7 +163,8 @@ Concurrent successful deliveries may
 create duplicate checks, but every such check is an identical success and a
 valid redelivery converges all exact App-owned duplicates.
 
-The production envelope is intentionally a singleton. `railway.toml` pins
+The production envelope is intentionally a singleton. The sole Railway
+config-as-code owner, `railway.json`, pins
 exactly one `us-east4-eqdc4a` replica and zero old/new deployment overlap;
 horizontal scaling is outside the reviewed quota model. It separates 16 cheap I/O workers from exactly two
 expensive verification workers and 16 queued verifications. Each GitHub
@@ -210,17 +211,17 @@ numeric ID, so an old generation or forged same-name Actions check is
 irrelevant. The generation digest binds exact `policy.toml`, `transitions.toml`,
 `check.py`, `service.py`, `generation.py`, canonical workflow bytes, both
 executable ruleset/branch-protection renderers, `Dockerfile`, `.dockerignore`,
-`railway.toml`, and the GitHub App manifest. The
+`railway.json`, and the GitHub App manifest. The
 Docker image copies the deployment files it hashes and executes
 `generation_digest()` during the build, so a real ignored/missing generation
 input fails the image build and local rendering matches deployed derivation.
 `Dockerfile` pins the multi-architecture
 Python image index digest, runs as UID/GID 65534, and installs no packages.
-`railway.toml` declares `/readyz` as the deployment health check with a
+`railway.json` declares `/readyz` as the deployment health check with a
 180-second timeout, single-region/single-replica scale, zero overlap, and
 bounded on-failure restart policy. `/healthz` is liveness, not deployment
-readiness. Railway config-as-code
-overrides dashboard deployment values for that release.
+readiness. Railway config-as-code overrides dashboard deployment values for
+that release; there is deliberately no second `railway.toml` owner.
 
 Runtime variables are `GITHUB_APP_ID`, `GITHUB_WEBHOOK_SECRET`, and
 `GITHUB_APP_PRIVATE_KEY`; Railway supplies `PORT`. The private key may contain

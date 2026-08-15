@@ -22,7 +22,7 @@ GENERATION_FILES = (
     "rulesets/render_app_ruleset.py",
     "rulesets/render_branch_protection.py",
     "Dockerfile",
-    "railway.toml",
+    "railway.json",
     ".dockerignore",
 )
 
@@ -69,7 +69,7 @@ def generation_digest(
         "rulesets/render_branch_protection.py": root
         / "rulesets/render_branch_protection.py",
         "Dockerfile": root.parent / "Dockerfile",
-        "railway.toml": root.parent / "railway.toml",
+        "railway.json": root.parent / "railway.json",
         ".dockerignore": root.parent / ".dockerignore",
     }
     digest = hashlib.sha256(b"ambush-external-assurance-generation-v1\0")

@@ -7,7 +7,6 @@ from pathlib import Path
 import shutil
 import sys
 import tempfile
-import tomllib
 import unittest
 
 
@@ -30,6 +29,35 @@ BRANCH_SPEC.loader.exec_module(branch_protection)
 
 
 class AppRulesetTests(unittest.TestCase):
+    def test_sole_maintainer_rule_does_not_require_a_manufactured_identity(self) -> None:
+        organization_members = {"bb-connor"}
+        latest_pusher = "bb-connor"
+        eligible_other_approvers = organization_members - {latest_pusher}
+        ruleset_document = ruleset.payload(4242)
+        branch_document = branch_protection.payload(4242)
+        ruleset_reviews = ruleset_document["rules"][0]["parameters"]
+        branch_reviews = branch_document["required_pull_request_reviews"]
+
+        self.assertEqual(eligible_other_approvers, set())
+        self.assertEqual(ruleset_document["bypass_actors"], [])
+        self.assertTrue(branch_document["enforce_admins"])
+        for label, parameters in (
+            ("ruleset", ruleset_reviews),
+            ("branch-protection", branch_reviews),
+        ):
+            with self.subTest(renderer=label):
+                self.assertEqual(
+                    (
+                        parameters["required_approving_review_count"],
+                        parameters["require_last_push_approval"],
+                    ),
+                    (0, False),
+                )
+        runbook = (PACKAGE_ROOT / "RULESETS.md").read_text(encoding="utf-8")
+        self.assertIn("direct pushes to `main`, including administrator pushes", runbook)
+        self.assertIn("requires zero approving reviews", runbook)
+        self.assertIn("does not weaken the external gate", runbook)
+
     def test_payload_requires_pr_and_exact_app_owned_check(self) -> None:
         document = ruleset.payload(4242)
 
@@ -38,8 +66,9 @@ class AppRulesetTests(unittest.TestCase):
         self.assertEqual(document["conditions"]["ref_name"]["include"], ["refs/heads/main"])
         pull_request, status_checks = document["rules"]
         self.assertEqual(pull_request["type"], "pull_request")
-        self.assertEqual(pull_request["parameters"]["required_approving_review_count"], 1)
-        self.assertTrue(pull_request["parameters"]["require_last_push_approval"])
+        self.assertEqual(pull_request["parameters"]["required_approving_review_count"], 0)
+        self.assertFalse(pull_request["parameters"]["require_last_push_approval"])
+        self.assertTrue(pull_request["parameters"]["required_review_thread_resolution"])
         self.assertEqual(status_checks["type"], "required_status_checks")
         self.assertTrue(status_checks["parameters"]["strict_required_status_checks_policy"])
         required_checks = status_checks["parameters"]["required_status_checks"]
@@ -64,9 +93,20 @@ class AppRulesetTests(unittest.TestCase):
         self.assertIn("PUT /repos/backbay-labs/ambush/rulesets/EXACT_RULESET_ID", runbook)
 
     def test_deployment_contract_is_one_nonoverlapping_rate_scoped_replica(self) -> None:
-        deployment = tomllib.loads(
-            (PACKAGE_ROOT.parent / "railway.toml").read_text(encoding="utf-8")
-        )["deploy"]
+        repository_root = PACKAGE_ROOT.parent
+        self.assertFalse((repository_root / "railway.toml").exists())
+        deployment_config = json.loads(
+            (repository_root / "railway.json").read_bytes()
+        )
+        self.assertEqual(
+            deployment_config["$schema"],
+            "https://railway.com/railway.schema.json",
+        )
+        self.assertEqual(
+            deployment_config["build"],
+            {"builder": "DOCKERFILE", "dockerfilePath": "Dockerfile"},
+        )
+        deployment = deployment_config["deploy"]
 
         self.assertEqual(
             deployment["multiRegionConfig"],
@@ -164,8 +204,12 @@ class AppRulesetTests(unittest.TestCase):
             },
         )
         self.assertEqual(
-            document["required_pull_request_reviews"]["required_approving_review_count"], 1
+            document["required_pull_request_reviews"]["required_approving_review_count"], 0
         )
+        self.assertFalse(
+            document["required_pull_request_reviews"]["require_last_push_approval"]
+        )
+        self.assertTrue(document["required_conversation_resolution"])
 
     def test_legacy_branch_protection_can_render_the_same_no_gap_bridge(self) -> None:
         prior = "3" * 64
@@ -199,9 +243,9 @@ class AppRulesetTests(unittest.TestCase):
             generation_files = {
                 **{relative: (PACKAGE_ROOT / relative, root / relative) for relative in package_files},
                 "Dockerfile": (PACKAGE_ROOT.parent / "Dockerfile", root.parent / "Dockerfile"),
-                "railway.toml": (
-                    PACKAGE_ROOT.parent / "railway.toml",
-                    root.parent / "railway.toml",
+                "railway.json": (
+                    PACKAGE_ROOT.parent / "railway.json",
+                    root.parent / "railway.json",
                 ),
                 ".dockerignore": (
                     PACKAGE_ROOT.parent / ".dockerignore",
@@ -258,7 +302,7 @@ class AppRulesetTests(unittest.TestCase):
             "rulesets/render_branch_protection.py": PACKAGE_ROOT
             / "rulesets/render_branch_protection.py",
             "Dockerfile": repository_root / "Dockerfile",
-            "railway.toml": repository_root / "railway.toml",
+            "railway.json": repository_root / "railway.json",
             ".dockerignore": repository_root / ".dockerignore",
         }
         self.assertEqual(set(generation.GENERATION_FILES), set(expected_sources))
@@ -272,7 +316,7 @@ class AppRulesetTests(unittest.TestCase):
         context_paths = {
             label: (
                 f"ambush-assurance/{label}"
-                if label not in {"Dockerfile", "railway.toml", ".dockerignore"}
+                if label not in {"Dockerfile", "railway.json", ".dockerignore"}
                 else label
             )
             for label in expected_sources
@@ -293,7 +337,7 @@ class AppRulesetTests(unittest.TestCase):
                 )
 
         dockerfile = (repository_root / "Dockerfile").read_text(encoding="utf-8")
-        self.assertIn("COPY Dockerfile railway.toml .dockerignore /app/", dockerfile)
+        self.assertIn("COPY Dockerfile railway.json .dockerignore /app/", dockerfile)
         self.assertIn("COPY ambush-assurance/ /app/ambush-assurance/", dockerfile)
         self.assertIn("from generation import generation_digest; generation_digest()", dockerfile)
 

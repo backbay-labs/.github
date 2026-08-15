@@ -206,7 +206,7 @@ G2-only rule. The legacy branch-protection renderer supports the same
 `--prior-generation` bridge if that fallback is already the active mechanism.
 
 The quota circuit has no cross-replica coordinator. Horizontal scaling is
-therefore prohibited by the generation-bound `railway.toml`: exactly one
+therefore prohibited by the generation-bound `railway.json`: exactly one
 `us-east4-eqdc4a` replica and zero deployment overlap are part of the reviewed
 release identity. API throttling does not terminate the process; liveness stays
 up, readiness stays false, and a bounded background identity probe honors the
@@ -219,12 +219,15 @@ without first designing and generation-binding shared quota coordination.
 ## Consequences of the minimal active rule
 
 The generated rule has no bypass actors. It applies only to `main` and has two
-rules: one reviewed pull request, and the exact generation-specific App-owned
-required check under strict base-current policy. Therefore:
+rules: one pull-request-only change path, and the exact generation-specific
+App-owned required check under strict base-current policy. Therefore:
 
-- direct pushes to `main`, including ordinary admin pushes, are rejected;
-- each change needs one approval, all threads resolved, and latest-push
-  approval by someone other than the latest pusher;
+- direct pushes to `main`, including administrator pushes, are rejected;
+- the live organization membership on 2026-08-15 contains only `bb-connor`, so
+  the rule requires zero approving reviews and does not require approval by
+  someone other than the latest pusher. Manufacturing a second identity is not
+  an acceptable merge mechanism. All review conversations must still be
+  resolved;
 - the head must be current with `main`; updating it emits `synchronize`, which
   leaves the new head blocked until its exact successful workflow attempt is
   externally revalidated;
@@ -232,6 +235,9 @@ required check under strict base-current policy. Therefore:
 - GitHub Actions App `15368` is execution evidence only: its check or job name
   cannot satisfy the rule; only the external App promotes the required context
   after it binds the exact run/path/event/head and both required jobs;
+- the zero-review sole-maintainer setting does not weaken the external gate:
+  only the generation-specific required context from the exact configured App
+  ID can authorize the strictly current head;
 - fork PRs receive no secret. GitHub calls the external webhook, and the App
   reads their Git objects as bytes using its base-repository installation;
 - if Railway or GitHub's API is unavailable, or verification fails, the check
@@ -242,6 +248,11 @@ required check under strict base-current policy. Therefore:
   Apply the G1+G2 bridge first, deploy the new image second, prove it third, and
   remove G1 last. The safe interim state is blocked, never acceptance via an old
   success.
+
+If a second trusted maintainer joins and human review becomes an intended
+authority, change both renderers and rotate the generation using the G1+G2
+bridge. Do not edit only the live rule: renderer and deployed generation bytes
+are part of the required context.
 
 The service handles only `workflow_run:completed`, not `merge_group`. Do not
 enable GitHub merge queue without adding and testing a separate merge-group
