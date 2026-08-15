@@ -6,12 +6,13 @@ Ambush repository and must be protected by separate ownership and review.
 
 ## What it proves
 
-The verifier reads the approved base commit and proposed merge commit through
+The verifier reads the approved base commit and proposed head commit through
 Git object plumbing. It requires the mapping, negative registry, omission
 registry, and local universe to agree on their stable IDs. The candidate must
 retain every base-owned invariant and omission ID unless this repository
-contains an unexpired transition bound to the exact repository, pull request,
-and base commit.
+contains an unexpired transition bound to the exact repository, base commit,
+head commit, and external-policy digest. The PR number is retained
+only as audit metadata; it is not authorization.
 
 The external policy also anchors the current Phase 285 floor of 59 invariant
 IDs and 5 omission IDs. Additive IDs are monotonic and may pass ordinary Ambush
@@ -68,9 +69,10 @@ PEM/DER parser and RS256 GitHub App JWT signer. It:
 - verifies `X-Hub-Signature-256` with a constant-time HMAC comparison;
 - accepts only `pull_request` `opened`, `reopened`, and `synchronize` deliveries
   for repository ID `1205258890` targeting `main`;
-- refetches the PR and requires its current base/head SHAs to equal the webhook;
-- creates or updates one deterministic `ambush-external-assurance` check run on
-  that exact head SHA, selecting existing runs by both external ID and App ID;
+- treats PR deliveries as read-only validation: they never create, patch,
+  complete, fail, or demote the required context;
+- refetches the PR and requires its current base/head/test-merge SHAs to equal
+  immutable GitHub objects before logging validation;
 - requires the candidate's CI workflow, mapping script, and negative-registry
   script to match externally reviewed SHA-256 digests;
 - requires two distinct unconditional workflow jobs, one for each gate, and
@@ -80,19 +82,34 @@ PEM/DER parser and RS256 GitHub App JWT signer. It:
   absolute `env -i` Bash shell; rejects job/step `if`, `continue-on-error`,
   runtime-name overrides, extra/preparatory steps, and duplicate workflow
   surfaces for either command;
-- leaves a statically valid PR check `in_progress`; it never marks success from
-  the PR event or from an Actions App check name;
-- accepts signed `workflow_run:completed` evidence only for the exact pinned
-  path, `pull_request` event, current head/base, and live PR;
-- queries that run's complete job inventory and requires exactly one successful,
-  non-skipped mapping job and one successful, non-skipped negative-registry job;
-- reruns the full static proof against exact Git objects immediately before it
-  promotes the App-owned check to success;
-- writes a completed failure for static failure, exact workflow failure/cancel,
-  missing/duplicate/skipped gate jobs, truncated objects, or API failures;
+- re-queries every signed `workflow_run:completed` by exact run ID and binds the
+  payload and API response to the same `run_attempt`, pinned path,
+  `pull_request` event, repository, conclusion, and synthetic test-merge SHA;
+- derives the authoritative base/head pair from the test merge's two ordered
+  parents, then requires the merge's protected workflow/script blobs to equal
+  the exact PR-head artifacts;
+- resolves at least one matching live open PR by the queried run's head
+  repository owner/ID and branch. This works when a fork run's real payload has
+  `pull_requests: []`;
+- queries every page of the exact attempt-specific jobs endpoint and requires
+  exactly one successful, non-skipped mapping job and one successful,
+  non-skipped negative-registry job, with every returned job bound to that
+  attempt;
+- reruns the full static proof before any check write. Only a fully verified
+  success creates `ambush-external-assurance` as `completed/success` on the PR
+  head; failure, cancellation, invalid evidence, truncation, and API errors
+  create no required check;
+- fully paginates check runs, selects only the exact name/external-ID/App-ID
+  tuple, ignores same-name Actions checks, and converges concurrent App-owned
+  duplicates to the same success state;
 - exposes unauthenticated `GET /healthz` without reading candidate data.
 
-The service is stateless. Sequential redeliveries update the same check run.
+The service is stateless and remote-monotone. Event order, delivery IDs,
+restarts, and same-head PR redeliveries cannot demote a success because PR and
+invalid workflow events never write. Concurrent successful deliveries may
+create duplicate checks, but every such check is an identical success and a
+valid redelivery converges all exact App-owned duplicates.
+
 The branch rule pins the required context to this App's numeric ID, so a forged
 same-name Actions check is irrelevant. `Dockerfile` pins the multi-architecture
 Python image index digest, runs as UID/GID 65534, and installs no packages.
@@ -101,7 +118,10 @@ Python image index digest, runs as UID/GID 65534, and installs no packages.
 Runtime variables are `GITHUB_APP_ID`, `GITHUB_WEBHOOK_SECRET`, and
 `GITHUB_APP_PRIVATE_KEY`; Railway supplies `PORT`. The private key may contain
 literal newlines or escaped `\n`. `GITHUB_API_URL` exists only for GitHub
-Enterprise/fake-server testing and defaults to `https://api.github.com`.
+Enterprise/fake-server testing and defaults to `https://api.github.com`. The
+service rejects non-HTTPS API URLs; HTTP is available only with the explicit
+`ASSURANCE_ALLOW_INSECURE_LOOPBACK_TESTS=1` test switch and a literal loopback
+host.
 
 ## Current activation blocker
 
@@ -125,6 +145,8 @@ id = "ambush-pr-123-rename-runtime-guard"
 repository_id = 1205258890
 pull_request = 123
 base_commit = "0123456789abcdef0123456789abcdef01234567"
+head_commit = "89abcdef0123456789abcdef0123456789abcdef"
+policy_digest = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
 expires_at = "2026-09-01T00:00:00Z"
 reason = "Rename the stable ID after splitting one decision into two guards."
 review = "https://github.com/backbay-labs/.github/pull/45"
@@ -136,7 +158,9 @@ add_omissions = []
 
 The actual removal sets must exactly equal the record, and every declared
 replacement must exist in the candidate. The record cannot be reused for
-another PR or base commit. After the Ambush PR merges, update the external
+another base, head, or policy digest; the PR number is audit prose only. The
+`policy_digest` is the SHA-256 of the exact trusted `policy.toml` bytes. After
+the Ambush PR merges, update the external
 minimum if the change intentionally replaces a floor ID, then delete the
 transition. Until that follow-up lands, unrelated Ambush PRs fail closed because
 their approved base is below the old external floor.
@@ -163,10 +187,12 @@ The suite constructs temporary Git repositories and covers:
 
 It also runs a fake GitHub HTTP service and covers invalid signatures,
 repository/event/action/base/head binding, stale deliveries, sequential
-idempotence, a PR that stays pending, an Actions App same-name check, wrong
-workflow/head/run-event rejection, two-job success promotion, missing/duplicate/
-skipped job failure, workflow failure/cancel, synchronize invalidation, exact
-success/failure check payloads, and truncated-tree fail-closed behavior. Crypto
+idempotence, PR-event read-only behavior, an Actions App same-name check, wrong
+workflow/head/run-event rejection, exact-attempt two-job success, missing/
+duplicate/skipped/mixed-attempt job rejection, workflow failure/cancel with no
+write, workflow-before-PR delivery, real fork payloads with an empty PR array,
+synthetic-merge parent/blob binding, check/job pagination beyond 100,
+synchronized duplicate creation, and truncated-tree fail-closed behavior. Crypto
 tests generate both PKCS#1 and PKCS#8 RSA keys, verify emitted JWT signatures
 with system OpenSSL, and reject malformed DER, wrong algorithms, and small keys.
 

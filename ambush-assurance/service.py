@@ -34,6 +34,7 @@ from check import (
     _validate_policy_path,
     load_policy,
     load_transitions,
+    verify_execution_binding,
     verify_snapshots,
 )
 
@@ -45,6 +46,7 @@ CHECK_NAME = "ambush-external-assurance"
 ALLOWED_ACTIONS = frozenset({"opened", "reopened", "synchronize"})
 MAX_WEBHOOK_BYTES = 2 * 1024 * 1024
 MAX_API_BYTES = 32 * 1024 * 1024
+MAX_API_PAGES = 1000
 HEX_OBJECT_ID = re.compile(r"^[0-9a-f]{40}$")
 
 
@@ -67,6 +69,7 @@ class Config:
     policy_path: Path
     transitions_path: Path
     port: int
+    allow_insecure_loopback: bool = False
 
     @classmethod
     def from_env(cls) -> "Config":
@@ -81,9 +84,9 @@ class Config:
         if app_id <= 0 or not secret or not private_key or not (1 <= port <= 65535):
             raise ServiceError("app ID, webhook secret, private key, and port must be non-empty and valid")
         api_url = os.environ.get("GITHUB_API_URL", "https://api.github.com").rstrip("/")
-        parsed = urllib.parse.urlparse(api_url)
-        if parsed.scheme not in {"http", "https"} or not parsed.netloc or parsed.query or parsed.fragment:
-            raise ServiceError("GITHUB_API_URL must be an absolute HTTP(S) origin or base path")
+        allow_insecure_loopback = (
+            os.environ.get("ASSURANCE_ALLOW_INSECURE_LOOPBACK_TESTS", "") == "1"
+        )
         return cls(
             app_id=app_id,
             webhook_secret=secret,
@@ -94,6 +97,7 @@ class Config:
                 os.environ.get("ASSURANCE_TRANSITIONS_PATH", package / "transitions.toml")
             ),
             port=port,
+            allow_insecure_loopback=allow_insecure_loopback,
         )
 
 
@@ -221,17 +225,33 @@ def create_app_jwt(app_id: int, private_key_pem: bytes, now: int | None = None) 
 class GitHubApi:
     def __init__(self, config: Config) -> None:
         self.config = config
+        parsed = urllib.parse.urlparse(config.api_url)
+        valid_origin = (
+            bool(parsed.netloc)
+            and parsed.username is None
+            and parsed.password is None
+            and not parsed.query
+            and not parsed.fragment
+        )
+        loopback = parsed.hostname in {"127.0.0.1", "::1", "localhost"}
+        if not valid_origin or not (
+            parsed.scheme == "https"
+            or (parsed.scheme == "http" and config.allow_insecure_loopback and loopback)
+        ):
+            raise ServiceError(
+                "GITHUB_API_URL must use HTTPS; HTTP is allowed only for explicit loopback tests"
+            )
 
-    def request_json(
+    def request_value(
         self,
         method: str,
         path: str,
         *,
         token: str,
         body: Mapping[str, object] | None = None,
-    ) -> dict[str, object]:
-        if not path.startswith("/"):
-            raise ServiceError("GitHub API path must be absolute")
+    ) -> object:
+        if not path.startswith("/") or path.startswith("//"):
+            raise ServiceError("GitHub API path must be an absolute origin-relative path")
         encoded = None
         if body is not None:
             encoded = json.dumps(body, separators=(",", ":"), sort_keys=True).encode("utf-8")
@@ -261,11 +281,27 @@ class GitHubApi:
         if status < 200 or status >= 300:
             raise ApiError(status)
         try:
-            document = json.loads(raw)
+            return json.loads(raw)
         except (UnicodeDecodeError, json.JSONDecodeError) as error:
             raise ServiceError("GitHub API returned invalid JSON") from error
+
+    def request_json(
+        self,
+        method: str,
+        path: str,
+        *,
+        token: str,
+        body: Mapping[str, object] | None = None,
+    ) -> dict[str, object]:
+        document = self.request_value(method, path, token=token, body=body)
         if not isinstance(document, dict):
             raise ServiceError("GitHub API returned a non-object JSON response")
+        return document
+
+    def request_list(self, path: str, *, token: str) -> list[object]:
+        document = self.request_value("GET", path, token=token)
+        if not isinstance(document, list):
+            raise ServiceError("GitHub API returned a non-array JSON response")
         return document
 
     def installation_token(self, installation_id: int) -> str:
@@ -306,6 +342,15 @@ class GitHubSnapshot:
         )
         if commit.get("sha") != self.revision:
             raise VerificationError(f"{label}: GitHub commit response is not bound to requested SHA")
+        raw_parents = commit.get("parents")
+        if not isinstance(raw_parents, list):
+            raise VerificationError(f"{label}: GitHub commit response omitted parent array")
+        parents: list[str] = []
+        for index, raw_parent in enumerate(raw_parents):
+            if not isinstance(raw_parent, dict) or not isinstance(raw_parent.get("sha"), str):
+                raise VerificationError(f"{label}: GitHub commit parent {index} is malformed")
+            parents.append(_require_sha(raw_parent["sha"], f"{label} parent {index} SHA"))
+        self.parents = tuple(parents)
         tree_object = commit.get("tree")
         if not isinstance(tree_object, dict) or not isinstance(tree_object.get("sha"), str):
             raise VerificationError(f"{label}: GitHub commit response omitted tree SHA")
@@ -442,14 +487,15 @@ def _utc_now() -> str:
     return dt.datetime.now(dt.timezone.utc).replace(microsecond=0).isoformat().replace("+00:00", "Z")
 
 
-def _safe_failure_summary(error: BaseException) -> str:
-    """Return a fixed diagnostic category without echoing candidate/API bytes."""
-
-    if isinstance(error, ApiError):
-        return f"GitHub API request failed closed (HTTP {error.status})."
-    if isinstance(error, VerificationError):
-        return "Exact base/head bytes did not satisfy the externally anchored assurance policy."
-    return "External assurance service failed closed before it could prove the policy."
+@dataclasses.dataclass(frozen=True)
+class PullRequestIdentity:
+    number: int
+    base_sha: str
+    head_sha: str
+    merge_sha: str
+    head_ref: str
+    head_repository_id: int
+    head_owner: str
 
 
 class WebhookApplication:
@@ -461,135 +507,225 @@ class WebhookApplication:
         if self.policy.repository != REPOSITORY or self.policy.repository_id != REPOSITORY_ID:
             raise ServiceError("trusted policy is not bound to the hard-coded Ambush repository identity")
 
-    def _check_runs_path(self, head_sha: str) -> str:
+    def _check_runs_path(self, head_sha: str, page: int) -> str:
         query = urllib.parse.urlencode(
-            {"check_name": CHECK_NAME, "filter": "all", "per_page": "100"}
+            {
+                "check_name": CHECK_NAME,
+                "filter": "all",
+                "per_page": "100",
+                "page": str(page),
+            }
         )
         return f"/repos/backbay-labs/ambush/commits/{head_sha}/check-runs?{query}"
 
-    def _find_check(self, token: str, head_sha: str, external_id: str) -> int | None:
-        response = self.api.request_json("GET", self._check_runs_path(head_sha), token=token)
-        checks = response.get("check_runs")
-        if not isinstance(checks, list):
-            raise ServiceError("GitHub check-runs response omitted check_runs array")
-        matches: list[int] = []
-        for check in checks:
+    def _list_checks(
+        self, token: str, head_sha: str, external_id: str
+    ) -> list[dict[str, object]]:
+        all_checks: list[dict[str, object]] = []
+        total: int | None = None
+        page = 1
+        seen_ids: set[int] = set()
+        while total is None or len(all_checks) < total:
+            if page > MAX_API_PAGES:
+                raise ServiceError("GitHub check-runs pagination exceeded the safety limit")
+            response = self.api.request_json(
+                "GET", self._check_runs_path(head_sha, page), token=token
+            )
+            page_total = response.get("total_count")
+            checks = response.get("check_runs")
+            if (
+                not isinstance(page_total, int)
+                or isinstance(page_total, bool)
+                or page_total < 0
+                or not isinstance(checks, list)
+                or len(checks) > 100
+            ):
+                raise ServiceError("GitHub check-runs inventory is malformed")
+            if total is None:
+                total = page_total
+            elif page_total != total:
+                raise ServiceError("GitHub check-runs total_count changed during pagination")
+            if not checks and len(all_checks) < total:
+                raise ServiceError("GitHub check-runs pagination ended before total_count")
+            for check in checks:
+                if not isinstance(check, dict):
+                    raise ServiceError("GitHub check-runs response contains a non-object")
+                check_id = check.get("id")
+                if (
+                    not isinstance(check_id, int)
+                    or isinstance(check_id, bool)
+                    or check_id <= 0
+                    or check_id in seen_ids
+                ):
+                    raise ServiceError("GitHub check-runs response contains an invalid duplicate ID")
+                seen_ids.add(check_id)
+                all_checks.append(check)
+            if len(all_checks) > total:
+                raise ServiceError("GitHub check-runs pages exceeded total_count")
+            page += 1
+        if total is None or len(all_checks) != total:
+            raise ServiceError("GitHub check-runs inventory did not match total_count")
+
+        matches: list[dict[str, object]] = []
+        for check in all_checks:
             if not isinstance(check, dict):
                 raise ServiceError("GitHub check-runs response contains a non-object")
             app = check.get("app")
-            check_id = check.get("id")
             if (
                 check.get("name") == CHECK_NAME
                 and check.get("external_id") == external_id
                 and isinstance(app, dict)
                 and app.get("id") == self.config.app_id
-                and isinstance(check_id, int)
-                and not isinstance(check_id, bool)
-                and check_id > 0
             ):
-                matches.append(check_id)
-        if len(matches) > 1:
-            raise ServiceError("multiple app-owned check runs share the deterministic external ID")
-        return matches[0] if matches else None
+                matches.append(check)
+        return matches
 
-    def _start_check(self, token: str, head_sha: str, external_id: str) -> int:
-        check_id = self._find_check(token, head_sha, external_id)
+    def _success_body(self, summary: str, *, head_sha: str | None = None, external_id: str | None = None) -> dict[str, object]:
         body: dict[str, object] = {
             "name": CHECK_NAME,
-            "head_sha": head_sha,
-            "status": "in_progress",
-            "started_at": _utc_now(),
-            "external_id": external_id,
+            "status": "completed",
+            "conclusion": "success",
+            "completed_at": _utc_now(),
             "output": {
-                "title": "Ambush external assurance is evaluating",
-                "summary": "Reading exact base and head Git objects without executing candidate code.",
+                "title": "Ambush external assurance passed",
+                "summary": summary[:60000],
             },
         }
-        if check_id is None:
+        if head_sha is not None:
+            body["head_sha"] = head_sha
+        if external_id is not None:
+            body["external_id"] = external_id
+        return body
+
+    def _publish_success(
+        self, token: str, head_sha: str, external_id: str, summary: str
+    ) -> None:
+        matches = self._list_checks(token, head_sha, external_id)
+        if not matches:
             response = self.api.request_json(
-                "POST", "/repos/backbay-labs/ambush/check-runs", token=token, body=body
+                "POST",
+                "/repos/backbay-labs/ambush/check-runs",
+                token=token,
+                body=self._success_body(summary, head_sha=head_sha, external_id=external_id),
             )
             created = response.get("id")
             if not isinstance(created, int) or isinstance(created, bool) or created <= 0:
                 raise ServiceError("GitHub create-check response omitted a positive ID")
-            return created
-        update_body = dict(body)
-        del update_body["head_sha"]
-        self.api.request_json(
-            "PATCH",
-            f"/repos/backbay-labs/ambush/check-runs/{check_id}",
-            token=token,
-            body=update_body,
-        )
-        return check_id
+            matches = self._list_checks(token, head_sha, external_id)
+            if not matches:
+                raise ServiceError("created check did not appear in the complete check inventory")
+        for check in matches:
+            if check.get("status") == "completed" and check.get("conclusion") == "success":
+                continue
+            check_id = _positive_int(check.get("id"), "check_run.id")
+            self.api.request_json(
+                "PATCH",
+                f"/repos/backbay-labs/ambush/check-runs/{check_id}",
+                token=token,
+                body=self._success_body(summary),
+            )
 
-    def _complete_check(
-        self, token: str, check_id: int, head_sha: str, conclusion: str, title: str, summary: str
-    ) -> None:
-        self.api.request_json(
-            "PATCH",
-            f"/repos/backbay-labs/ambush/check-runs/{check_id}",
-            token=token,
-            body={
-                "name": CHECK_NAME,
-                "status": "completed",
-                "conclusion": conclusion,
-                "completed_at": _utc_now(),
-                "output": {"title": title[:255], "summary": summary[:60000]},
-            },
-        )
-
-    def _current_pr_matches(
-        self, token: str, number: int, event_base: str, event_head: str
-    ) -> bool:
+    def _pull_request(self, token: str, number: int) -> PullRequestIdentity:
         current = self.api.request_json(
             "GET", f"/repos/backbay-labs/ambush/pulls/{number}", token=token
         )
+        if current.get("state") != "open":
+            raise VerificationError("pull request is not open")
         base = _object(current.get("base"), "current pull_request.base")
         head = _object(current.get("head"), "current pull_request.head")
         base_repo = _object(base.get("repo"), "current pull_request.base.repo")
-        current_base = _require_sha(_string(base.get("sha"), "current base.sha"), "current base SHA")
-        current_head = _require_sha(_string(head.get("sha"), "current head.sha"), "current head SHA")
-        return (
-            current.get("state") == "open"
-            and base.get("ref") == BASE_REF
-            and base_repo.get("id") == REPOSITORY_ID
-            and current_base == event_base
-            and current_head == event_head
+        head_repo = _object(head.get("repo"), "current pull_request.head.repo")
+        head_owner = _object(head_repo.get("owner"), "current pull_request.head.repo.owner")
+        if base.get("ref") != BASE_REF or base_repo.get("id") != REPOSITORY_ID:
+            raise VerificationError("pull request base is not the protected Ambush main branch")
+        return PullRequestIdentity(
+            number=number,
+            base_sha=_require_sha(_string(base.get("sha"), "current base.sha"), "current base SHA"),
+            head_sha=_require_sha(_string(head.get("sha"), "current head.sha"), "current head SHA"),
+            merge_sha=_require_sha(
+                _string(current.get("merge_commit_sha"), "current merge_commit_sha"),
+                "current test merge SHA",
+            ),
+            head_ref=_string(head.get("ref"), "current head.ref"),
+            head_repository_id=_positive_int(head_repo.get("id"), "current head.repo.id"),
+            head_owner=_string(head_owner.get("login"), "current head.repo.owner.login"),
         )
 
-    def _external_id(self, number: int, base_sha: str, head_sha: str) -> str:
-        return f"ambush-assurance:{REPOSITORY_ID}:{number}:{base_sha}:{head_sha}"
+    def _external_id(self, base_sha: str, head_sha: str) -> str:
+        return (
+            f"ambush-assurance:v2:{REPOSITORY_ID}:{base_sha}:{head_sha}:"
+            f"{self.policy.policy_digest}"
+        )
 
-    def _verify_static(self, token: str, number: int, base_sha: str, head_sha: str):
-        base_snapshot = GitHubSnapshot(self.api, token, base_sha, "base")
-        head_snapshot = GitHubSnapshot(self.api, token, head_sha, "candidate")
-        return verify_snapshots(
+    def _verify_context(self, token: str, pull_request: PullRequestIdentity):
+        base_snapshot = GitHubSnapshot(self.api, token, pull_request.base_sha, "base")
+        head_snapshot = GitHubSnapshot(self.api, token, pull_request.head_sha, "candidate")
+        merge_snapshot = GitHubSnapshot(self.api, token, pull_request.merge_sha, "test merge")
+        if merge_snapshot.parents != (pull_request.base_sha, pull_request.head_sha):
+            raise VerificationError("test merge parents do not exactly bind base then head")
+        result = verify_snapshots(
             policy=self.policy,
             transitions=self.transitions,
             base=base_snapshot,
             candidate=head_snapshot,
             repository_id=REPOSITORY_ID,
-            pull_request=number,
+            pull_request=pull_request.number,
         )
-
-    def _execution_jobs_succeeded(self, token: str, run_id: int) -> None:
-        query = urllib.parse.urlencode({"filter": "latest", "per_page": "100"})
-        response = self.api.request_json(
-            "GET",
-            f"/repos/backbay-labs/ambush/actions/runs/{run_id}/jobs?{query}",
-            token=token,
-        )
-        jobs = response.get("jobs")
-        total = response.get("total_count")
-        if (
-            not isinstance(jobs, list)
-            or not isinstance(total, int)
-            or isinstance(total, bool)
-            or total != len(jobs)
-            or total > 100
+        verify_execution_binding(merge_snapshot, self.policy)
+        execution = self.policy.execution
+        for path in (
+            execution.workflow_path,
+            execution.mapping_script_path,
+            execution.negative_script_path,
         ):
-            raise VerificationError("workflow-run job inventory is missing, paginated, or malformed")
+            if (
+                head_snapshot.regular_blob_mode(path) != merge_snapshot.regular_blob_mode(path)
+                or head_snapshot.read_regular_blob(path) != merge_snapshot.read_regular_blob(path)
+            ):
+                raise VerificationError(
+                    "test merge protected execution artifact differs from exact PR head"
+                )
+        return result
+
+    def _execution_jobs_succeeded(self, token: str, run_id: int, run_attempt: int) -> None:
+        jobs: list[dict[str, object]] = []
+        total: int | None = None
+        page = 1
+        while total is None or len(jobs) < total:
+            if page > MAX_API_PAGES:
+                raise VerificationError("workflow-run job pagination exceeded the safety limit")
+            query = urllib.parse.urlencode({"per_page": "100", "page": str(page)})
+            response = self.api.request_json(
+                "GET",
+                f"/repos/backbay-labs/ambush/actions/runs/{run_id}/attempts/"
+                f"{run_attempt}/jobs?{query}",
+                token=token,
+            )
+            page_jobs = response.get("jobs")
+            page_total = response.get("total_count")
+            if (
+                not isinstance(page_jobs, list)
+                or len(page_jobs) > 100
+                or not isinstance(page_total, int)
+                or isinstance(page_total, bool)
+                or page_total < 0
+            ):
+                raise VerificationError("workflow-run job inventory is malformed")
+            if total is None:
+                total = page_total
+            elif total != page_total:
+                raise VerificationError("workflow-run job total changed during pagination")
+            if not page_jobs and len(jobs) < total:
+                raise VerificationError("workflow-run job pages ended before total_count")
+            for job in page_jobs:
+                if not isinstance(job, dict) or job.get("run_attempt") != run_attempt:
+                    raise VerificationError("workflow-run job is not bound to the exact run attempt")
+                jobs.append(job)
+            if len(jobs) > total:
+                raise VerificationError("workflow-run job pages exceeded total_count")
+            page += 1
+        if total is None or len(jobs) != total:
+            raise VerificationError("workflow-run job inventory did not match total_count")
         required = (
             (self.policy.execution.mapping_job_name, "mapping"),
             (self.policy.execution.negative_job_name, "negative-registry"),
@@ -605,6 +741,66 @@ class WebhookApplication:
                 raise VerificationError(
                     f"externally pinned {label} job was skipped, incomplete, or unsuccessful"
                 )
+
+    def _resolve_live_pull_requests(
+        self,
+        token: str,
+        run: dict[str, object],
+        base_sha: str,
+        head_sha: str,
+        merge_sha: str,
+    ) -> list[PullRequestIdentity]:
+        head_repository = _object(run.get("head_repository"), "workflow run head_repository")
+        head_owner = _object(
+            head_repository.get("owner"), "workflow run head_repository.owner"
+        )
+        head_repository_id = _positive_int(
+            head_repository.get("id"), "workflow run head_repository.id"
+        )
+        owner = _string(head_owner.get("login"), "workflow run head_repository.owner.login")
+        branch = _string(run.get("head_branch"), "workflow run head_branch")
+        numbers: set[int] = set()
+        page = 1
+        while True:
+            if page > MAX_API_PAGES:
+                raise ServiceError("GitHub pull request pagination exceeded the safety limit")
+            query = urllib.parse.urlencode(
+                {
+                    "state": "open",
+                    "base": BASE_REF,
+                    "head": f"{owner}:{branch}",
+                    "per_page": "100",
+                    "page": str(page),
+                }
+            )
+            candidates = self.api.request_list(
+                f"/repos/backbay-labs/ambush/pulls?{query}", token=token
+            )
+            if len(candidates) > 100:
+                raise ServiceError("GitHub pull request page exceeded requested size")
+            for candidate in candidates:
+                candidate_object = _object(candidate, "pull request list entry")
+                numbers.add(_positive_int(candidate_object.get("number"), "pull request number"))
+            if len(candidates) < 100:
+                break
+            page += 1
+        matches: list[PullRequestIdentity] = []
+        for number in sorted(numbers):
+            pull_request = self._pull_request(token, number)
+            if (
+                pull_request.base_sha == base_sha
+                and pull_request.head_sha == head_sha
+                and pull_request.merge_sha == merge_sha
+                and pull_request.head_repository_id == head_repository_id
+                and pull_request.head_owner == owner
+                and pull_request.head_ref == branch
+            ):
+                matches.append(pull_request)
+        if not matches:
+            raise VerificationError(
+                "no live open pull request binds the exact run base, head, and test merge"
+            )
+        return matches
 
     def _handle_pull_request(self, root: dict[str, object]) -> tuple[int, dict[str, object]]:
         action = _string(root.get("action"), "action")
@@ -627,49 +823,13 @@ class WebhookApplication:
 
         try:
             token = self.api.installation_token(installation_id)
-            if not self._current_pr_matches(token, number, base_sha, head_sha):
+            current = self._pull_request(token, number)
+            if current.base_sha != base_sha or current.head_sha != head_sha:
                 return 202, {"status": "ignored", "reason": "stale-or-closed"}
-            external_id = self._external_id(number, base_sha, head_sha)
-            check_id = self._start_check(token, head_sha, external_id)
-        except (ServiceError, VerificationError, OSError) as error:
-            return 503, {"error": _safe_failure_summary(error)}
-
-        try:
-            result = self._verify_static(token, number, base_sha, head_sha)
-            summary = (
-                f"Static proof passed: base {len(result.base.invariants)} invariants and "
-                f"{len(result.base.omissions)} omissions; head "
-                f"{len(result.candidate.invariants)} invariants and "
-                f"{len(result.candidate.omissions)} omissions. Waiting for the exact pinned "
-                "pull_request workflow run and both required jobs."
-            )
-            self.api.request_json(
-                "PATCH",
-                f"/repos/backbay-labs/ambush/check-runs/{check_id}",
-                token=token,
-                body={
-                    "name": CHECK_NAME,
-                    "status": "in_progress",
-                    "output": {
-                        "title": "Static assurance passed; execution evidence pending",
-                        "summary": summary,
-                    },
-                },
-            )
-            return 200, {"status": "in_progress", "head_sha": head_sha}
-        except (ServiceError, VerificationError, OSError) as error:
-            try:
-                self._complete_check(
-                    token,
-                    check_id,
-                    head_sha,
-                    "failure",
-                    "Ambush external assurance failed closed",
-                    _safe_failure_summary(error),
-                )
-            except (ServiceError, VerificationError, OSError) as report_error:
-                return 503, {"error": _safe_failure_summary(report_error)}
-            return 200, {"status": "completed", "conclusion": "failure", "head_sha": head_sha}
+            self._verify_context(token, current)
+            return 200, {"status": "validated", "head_sha": head_sha}
+        except (ServiceError, VerificationError, OSError):
+            return 202, {"status": "blocked", "reason": "verification"}
 
     def _handle_workflow_run(self, root: dict[str, object]) -> tuple[int, dict[str, object]]:
         if root.get("action") != "completed":
@@ -677,92 +837,60 @@ class WebhookApplication:
         repository = _object(root.get("repository"), "repository")
         if repository.get("id") != REPOSITORY_ID or repository.get("full_name") != REPOSITORY:
             return 202, {"status": "ignored", "reason": "repository"}
-        run = _object(root.get("workflow_run"), "workflow_run")
-        if run.get("path") != self.policy.execution.workflow_path:
-            return 202, {"status": "ignored", "reason": "workflow-path"}
-        if run.get("event") != "pull_request":
-            return 202, {"status": "ignored", "reason": "run-event"}
-        if run.get("status") != "completed":
-            return 400, {"error": "completed workflow_run delivery has non-completed status"}
-        run_id = _positive_int(run.get("id"), "workflow_run.id")
-        head_sha = _require_sha(
-            _string(run.get("head_sha"), "workflow_run.head_sha"), "workflow run head SHA"
+        delivery_run = _object(root.get("workflow_run"), "workflow_run")
+        run_id = _positive_int(delivery_run.get("id"), "workflow_run.id")
+        run_attempt = _positive_int(
+            delivery_run.get("run_attempt"), "workflow_run.run_attempt"
         )
-        pull_requests = run.get("pull_requests")
-        if not isinstance(pull_requests, list) or len(pull_requests) != 1:
-            return 202, {"status": "ignored", "reason": "ambiguous-pull-request"}
-        run_pr = _object(pull_requests[0], "workflow_run.pull_requests[0]")
-        number = _positive_int(run_pr.get("number"), "workflow_run pull request number")
-        base = _object(run_pr.get("base"), "workflow_run pull request base")
-        head = _object(run_pr.get("head"), "workflow_run pull request head")
-        base_repo = _object(base.get("repo"), "workflow_run pull request base.repo")
-        if base.get("ref") != BASE_REF or base_repo.get("id") != REPOSITORY_ID:
-            return 202, {"status": "ignored", "reason": "base"}
-        base_sha = _require_sha(_string(base.get("sha"), "workflow_run base.sha"), "run base SHA")
-        pr_head_sha = _require_sha(
-            _string(head.get("sha"), "workflow_run pull request head.sha"), "run PR head SHA"
-        )
-        if pr_head_sha != head_sha:
-            return 202, {"status": "ignored", "reason": "head-binding"}
         installation = _object(root.get("installation"), "installation")
         installation_id = _positive_int(installation.get("id"), "installation.id")
 
         try:
             token = self.api.installation_token(installation_id)
-            if not self._current_pr_matches(token, number, base_sha, head_sha):
-                return 202, {"status": "ignored", "reason": "stale-or-closed"}
-            external_id = self._external_id(number, base_sha, head_sha)
-            check_id = self._find_check(token, head_sha, external_id)
-            if check_id is None:
-                return 202, {"status": "ignored", "reason": "static-check-missing"}
-        except (ServiceError, VerificationError, OSError) as error:
-            return 503, {"error": _safe_failure_summary(error)}
-
-        conclusion = run.get("conclusion")
-        if conclusion != "success":
-            try:
-                self._complete_check(
-                    token,
-                    check_id,
-                    head_sha,
-                    "failure",
-                    "Pinned CI workflow did not succeed",
-                    "The exact pull_request workflow run failed, was cancelled, or was skipped.",
-                )
-            except (ServiceError, VerificationError, OSError) as error:
-                return 503, {"error": _safe_failure_summary(error)}
-            return 200, {"status": "completed", "conclusion": "failure", "head_sha": head_sha}
-
-        try:
-            self._execution_jobs_succeeded(token, run_id)
-            result = self._verify_static(token, number, base_sha, head_sha)
+            run = self.api.request_json(
+                "GET", f"/repos/backbay-labs/ambush/actions/runs/{run_id}", token=token
+            )
+            run_repository = _object(run.get("repository"), "workflow run repository")
+            if (
+                run.get("id") != run_id
+                or run.get("run_attempt") != run_attempt
+                or run_repository.get("id") != REPOSITORY_ID
+                or run.get("path") != self.policy.execution.workflow_path
+                or run.get("event") != "pull_request"
+                or run.get("status") != "completed"
+                or run.get("conclusion") != "success"
+            ):
+                raise VerificationError("exact queried workflow run is not an eligible success")
+            for field in ("run_attempt", "path", "event", "status", "conclusion", "head_sha"):
+                if delivery_run.get(field) != run.get(field):
+                    raise VerificationError(
+                        "workflow_run delivery does not match the exact queried run"
+                    )
+            merge_sha = _require_sha(
+                _string(run.get("head_sha"), "workflow run head_sha"),
+                "workflow run test merge SHA",
+            )
+            merge_snapshot = GitHubSnapshot(self.api, token, merge_sha, "workflow test merge")
+            if len(merge_snapshot.parents) != 2:
+                raise VerificationError("workflow test merge must have exactly two parents")
+            base_sha, head_sha = merge_snapshot.parents
+            pull_requests = self._resolve_live_pull_requests(
+                token, run, base_sha, head_sha, merge_sha
+            )
+            self._execution_jobs_succeeded(token, run_id, run_attempt)
+            result = self._verify_context(token, pull_requests[0])
             summary = (
                 "Exact pinned pull_request workflow and both distinct required jobs succeeded. "
                 f"Static proof revalidated {len(result.candidate.invariants)} invariants and "
-                f"{len(result.candidate.omissions)} omissions on the exact head."
+                f"{len(result.candidate.omissions)} omissions on the exact head; the test merge "
+                "bound the exact base/head and protected execution artifacts."
             )
-            self._complete_check(
-                token,
-                check_id,
-                head_sha,
-                "success",
-                "Ambush external assurance passed",
-                summary,
+            self._publish_success(
+                token, head_sha, self._external_id(base_sha, head_sha), summary
             )
             return 200, {"status": "completed", "conclusion": "success", "head_sha": head_sha}
-        except (ServiceError, VerificationError, OSError) as error:
-            try:
-                self._complete_check(
-                    token,
-                    check_id,
-                    head_sha,
-                    "failure",
-                    "Ambush external assurance failed closed",
-                    _safe_failure_summary(error),
-                )
-            except (ServiceError, VerificationError, OSError) as report_error:
-                return 503, {"error": _safe_failure_summary(report_error)}
-            return 200, {"status": "completed", "conclusion": "failure", "head_sha": head_sha}
+        except (ServiceError, VerificationError, OSError):
+            return 202, {"status": "blocked", "reason": "verification"}
 
     def handle_webhook(self, headers: Mapping[str, str], body: bytes) -> tuple[int, dict[str, object]]:
         signature = headers.get("x-hub-signature-256", "")
@@ -775,14 +903,23 @@ class WebhookApplication:
         delivery = headers.get("x-github-delivery", "")
         if event not in {"pull_request", "workflow_run"}:
             return 202, {"status": "ignored", "reason": "event"}
-        if not delivery or len(delivery) > 200:
-            return 400, {"error": "missing or invalid delivery ID"}
+        delivery_marker = (
+            hashlib.sha256(delivery.encode("utf-8", "replace")).hexdigest()[:12]
+            if delivery
+            else "missing"
+        )
         try:
             payload = json.loads(body)
             root = _object(payload, "payload")
             if event == "pull_request":
-                return self._handle_pull_request(root)
-            return self._handle_workflow_run(root)
+                result = self._handle_pull_request(root)
+            else:
+                result = self._handle_workflow_run(root)
+            print(
+                f"webhook event={event} delivery={delivery_marker} result={result[1].get('status', 'error')}",
+                file=sys.stderr,
+            )
+            return result
         except (ServiceError, VerificationError, UnicodeDecodeError, json.JSONDecodeError) as error:
             return 400, {"error": str(error)}
 

@@ -30,13 +30,12 @@ Primary references:
 
 The App manifest requests only the repository permissions needed by this path:
 
-- `actions:read` to bind a completed run ID to its full, non-paginated job
-  inventory and require both dedicated gate jobs;
+- `actions:read` to bind a completed run ID and attempt to its fully paginated,
+  attempt-specific job inventory and require both dedicated gate jobs;
 - `contents:read` to fetch immutable Git commits, trees, and blobs;
-- `pull_requests:read` to bind a delivery to the PR's current exact base/head;
-- `checks:write` to create and update the required check run;
-- `statuses:write` because GitHub's ruleset UI/documentation requires it before
-  an App can be selected as the expected source of a required status check.
+- `pull_requests:read` to resolve the queried run to a live PR whose exact
+  base/head/test-merge context matches;
+- `checks:write` to create and converge the required successful check run.
 
 It subscribes only to `pull_request` and `workflow_run` and is private. Install
 it only on Ambush. No OAuth user authorization is requested.
@@ -83,12 +82,13 @@ These are future authorized steps, not commands executed by this package:
    `github-app-manifest.json` with the Railway public origin plus `/webhook`,
    register the private App, and record the returned numeric App `id`, PEM, and
    webhook secret. Install it only on `backbay-labs/ambush`.
-3. After the topology blocker is fixed and its exact bytes are pinned, open,
-   reopen, or synchronize a harmless Ambush PR. Confirm the App check remains
-   `in_progress` after static proof, then is promoted only after the exact
-   `pull_request` workflow completes and both dedicated jobs are successful.
-   Confirm its `app.id` equals the returned App ID. GitHub requires a recent
-   check before it can be selected as the expected source.
+3. After the topology blocker is fixed and its exact bytes are pinned, run a
+   harmless Ambush PR. Confirm that PR deliveries and incomplete/failed runs
+   create no required context, then confirm only the exact successful
+   `pull_request` attempt with both dedicated jobs creates
+   `completed/success` on the PR head. Confirm its `app.id` equals the returned
+   App ID. GitHub requires a recent check before it can be selected as the
+   expected source.
 4. Render and review one protection payload. Prefer the repository ruleset:
 
    ```bash
@@ -137,16 +137,16 @@ strict base-current policy. Therefore:
 - each change needs one approval, all threads resolved, and latest-push
   approval by someone other than the latest pusher;
 - the head must be current with `main`; updating it emits `synchronize`, which
-  causes the App to re-evaluate the new exact head against the new exact base;
+  leaves the new head blocked until its exact successful workflow attempt is
+  externally revalidated;
 - optional, scheduled, nightly, and unrelated Actions jobs are not required;
 - GitHub Actions App `15368` is execution evidence only: its check or job name
   cannot satisfy the rule; only the external App promotes the required context
   after it binds the exact run/path/event/head and both required jobs;
 - fork PRs receive no secret. GitHub calls the external webhook, and the App
   reads their Git objects as bytes using its base-repository installation;
-- if Railway or GitHub's API is unavailable, the check remains absent/pending
-  or is completed as failure. Merge is blocked, which is the intended failure
-  mode.
+- if Railway or GitHub's API is unavailable, or verification fails, the check
+  remains absent. Merge is blocked, which is the intended failure mode.
 
 The service handles `opened`, `reopened`, and `synchronize`, not `merge_group`.
 Do not enable GitHub merge queue without adding and testing a separate
@@ -157,15 +157,18 @@ merge-group binding design.
 An invariant deletion or rename cannot be authorized in the Ambush PR. First:
 
 1. Merge a separately reviewed `.github` PR adding an exact, expiring
-   `transitions.toml` record bound to the Ambush repository ID, PR number, and
-   current base SHA, then deploy that reviewed policy image.
+   `transitions.toml` record bound to the Ambush repository ID, current base
+   SHA, exact candidate head SHA, and SHA-256 of the trusted `policy.toml`, then
+   deploy that reviewed policy image. A PR number may be stored only as audit
+   metadata.
 2. Synchronize the Ambush PR. The App permits only the record's exact removals
    and requires its declared replacement IDs to exist.
 3. After the Ambush PR merges, immediately merge and deploy a `.github` PR that
    updates the minimum floor when appropriate and deletes the spent transition.
 
-If `main` advances before step 2, the base-bound authorization stops matching;
-review a new external transition for the new base. This friction is deliberate.
+If `main` or the candidate head advances before step 2, the commit-bound
+authorization stops matching; review a new external transition for the new
+pair. This friction is deliberate.
 
 ## Required-workflow capability probe (optional)
 
@@ -193,13 +196,20 @@ diagnostic rejects this path. The App-pinned rule does not depend on this probe.
 Local tests do not prove hosted enforcement. Before calling the P1 closed, use
 a fork PR and verify all of the following at the exact head SHA:
 
-- coherent checker/map/registry/universe removal produces the App-owned failure;
+- coherent checker/map/registry/universe removal leaves the App-owned required
+  context absent;
 - local Actions emits the same name but cannot satisfy the App-pinned rule;
-- the PR event alone leaves the App-owned check pending;
+- the PR event alone creates or patches no required check;
 - wrong workflow path, head SHA, or run event cannot promote it;
-- missing, duplicate, failed, cancelled, or skipped gate jobs produce failure;
-- the exact successful run promotes only after the full static proof reruns;
-- a protected symlink or gitlink produces failure;
-- an API/truncation fault produces failure or leaves the check unsatisfied;
-- an exact reviewed base/PR-bound transition permits only its declared rename;
-- moving `main` makes the PR out of date, and synchronization reruns the App.
+- missing, duplicate, mixed-attempt, failed, cancelled, or skipped gate jobs
+  leave it absent;
+- a real fork payload with `pull_requests: []` resolves through the queried run
+  owner/branch and matching live PR;
+- a synthetic merge whose ordered parents or protected blobs do not match the
+  exact base/head leaves it absent;
+- the exact successful attempt creates success only after the full static proof
+  reruns;
+- a protected symlink, gitlink, API fault, or truncated tree leaves it absent;
+- an exact reviewed base/head/policy-bound transition permits only its declared
+  rename;
+- moving `main` or the PR head requires a new exact workflow success.

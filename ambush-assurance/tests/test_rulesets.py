@@ -55,7 +55,6 @@ class AppRulesetTests(unittest.TestCase):
                 "checks": "write",
                 "contents": "read",
                 "pull_requests": "read",
-                "statuses": "write",
             },
         )
 

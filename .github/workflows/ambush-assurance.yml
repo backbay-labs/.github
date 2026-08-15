@@ -15,7 +15,7 @@ jobs:
 
     env:
       BASE_SHA: ${{ github.event.pull_request.base.sha }}
-      CANDIDATE_SHA: ${{ github.sha }}
+      CANDIDATE_SHA: ${{ github.event.pull_request.head.sha }}
       PR_NUMBER: ${{ github.event.pull_request.number }}
       PYTHONSAFEPATH: "1"
       PYTHONDONTWRITEBYTECODE: "1"
@@ -47,11 +47,11 @@ jobs:
           submodules: false
           lfs: false
 
-      - name: Checkout proposed merge as untrusted data
+      - name: Checkout exact proposed head as untrusted data
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
           repository: backbay-labs/ambush
-          ref: refs/pull/${{ github.event.pull_request.number }}/merge
+          ref: ${{ github.event.pull_request.head.sha }}
           path: candidate
           fetch-depth: 1
           persist-credentials: false

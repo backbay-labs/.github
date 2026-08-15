@@ -151,25 +151,30 @@ class GitFixture:
             f'negative_shell = {json.dumps(PINNED_SHELL)}\n',
             encoding="utf-8",
         )
-        self.transitions_path.write_text("schema_version = 1\n", encoding="utf-8")
+        self.transitions_path.write_text("schema_version = 2\n", encoding="utf-8")
 
     def write_transition(
         self,
         *,
         base_commit: str,
+        head_commit: str,
         remove_invariants: set[str],
         add_invariants: set[str],
         remove_omissions: set[str] | None = None,
         add_omissions: set[str] | None = None,
         pull_request: int = 17,
+        policy_digest: str | None = None,
     ) -> None:
+        digest = policy_digest or hashlib.sha256(self.policy_path.read_bytes()).hexdigest()
         self.transitions_path.write_text(
-            "schema_version = 1\n\n"
+            "schema_version = 2\n\n"
             "[[transition]]\n"
             'id = "fixture-reviewed-rename"\n'
             "repository_id = 1205258890\n"
             f"pull_request = {pull_request}\n"
             f"base_commit = {json.dumps(base_commit)}\n"
+            f"head_commit = {json.dumps(head_commit)}\n"
+            f"policy_digest = {json.dumps(digest)}\n"
             'expires_at = "2099-01-01T00:00:00Z"\n'
             'reason = "Reviewed stable-ID rename fixture."\n'
             'review = "https://github.com/backbay-labs/.github/pull/999"\n'
@@ -256,11 +261,12 @@ class ExternalAssuranceTests(unittest.TestCase):
         with self.assertRaisesRegex(assurance.VerificationError, INVARIANT_B):
             self.fixture.verify(self.base, candidate)
 
-    def test_reviewed_pr_and_base_bound_transition_authorizes_exact_rename(self) -> None:
+    def test_reviewed_commit_and_policy_bound_transition_authorizes_exact_rename(self) -> None:
         self.fixture.write_semantics({INVARIANT_A, INVARIANT_C}, {OMISSION_A})
         candidate = self.fixture.commit("reviewed stable invariant rename")
         self.fixture.write_transition(
             base_commit=self.base,
+            head_commit=candidate,
             remove_invariants={INVARIANT_B},
             add_invariants={INVARIANT_C},
         )
@@ -276,12 +282,50 @@ class ExternalAssuranceTests(unittest.TestCase):
         candidate = self.fixture.commit("rename from newer base")
         self.fixture.write_transition(
             base_commit=self.base,
+            head_commit=candidate,
             remove_invariants={INVARIANT_B},
             add_invariants={INVARIANT_C},
         )
 
         with self.assertRaisesRegex(assurance.VerificationError, "without an external transition"):
             self.fixture.verify(newer_base, candidate)
+
+    def test_transition_authority_does_not_depend_on_pr_number_for_same_commits(self) -> None:
+        self.fixture.write_semantics({INVARIANT_A, INVARIANT_C}, {OMISSION_A})
+        candidate = self.fixture.commit("reviewed stable invariant rename")
+        self.fixture.write_transition(
+            base_commit=self.base,
+            head_commit=candidate,
+            remove_invariants={INVARIANT_B},
+            add_invariants={INVARIANT_C},
+            pull_request=17,
+        )
+
+        result = self.fixture.verify(self.base, candidate, pull_request=999)
+
+        self.assertEqual(result.transition_id, "fixture-reviewed-rename")
+
+    def test_transition_cannot_be_reused_for_another_head_or_policy_digest(self) -> None:
+        self.fixture.write_semantics({INVARIANT_A, INVARIANT_C}, {OMISSION_A})
+        candidate = self.fixture.commit("reviewed stable invariant rename")
+        self.fixture.write_transition(
+            base_commit=self.base,
+            head_commit="f" * 40,
+            remove_invariants={INVARIANT_B},
+            add_invariants={INVARIANT_C},
+        )
+        with self.assertRaisesRegex(assurance.VerificationError, "without an external transition"):
+            self.fixture.verify(self.base, candidate)
+
+        self.fixture.write_transition(
+            base_commit=self.base,
+            head_commit=candidate,
+            policy_digest="0" * 64,
+            remove_invariants={INVARIANT_B},
+            add_invariants={INVARIANT_C},
+        )
+        with self.assertRaisesRegex(assurance.VerificationError, "without an external transition"):
+            self.fixture.verify(self.base, candidate)
 
     def test_symlink_on_protected_artifact_is_rejected(self) -> None:
         universe = self.fixture.repository / "docs/assurance/universe.toml"
@@ -383,6 +427,8 @@ class PackageContractTests(unittest.TestCase):
         self.assertIn("contents: read", workflow)
         self.assertNotIn("secrets.", workflow)
         self.assertNotIn("persist-credentials: true", workflow)
+        self.assertIn("CANDIDATE_SHA: ${{ github.event.pull_request.head.sha }}", workflow)
+        self.assertNotIn("refs/pull/", workflow)
         self.assertEqual(workflow.count("actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1"), 3)
 
 

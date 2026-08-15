@@ -29,6 +29,8 @@ INVARIANT_B = "RUNTIME-BETA-REFUSES"
 OMISSION_A = "OMIT-RUNTIME-ALPHA-NONDECISION"
 BASE_SHA = "a" * 40
 HEAD_SHA = "b" * 40
+MERGE_SHA = "d" * 40
+RUN_ATTEMPT = 2
 APP_ID = 4242
 WEBHOOK_SECRET = b"fixture-webhook-secret"
 MAPPING_SCRIPT = b"#!/bin/sh\nexit 0\n"
@@ -123,23 +125,48 @@ class FakeGitHubState:
         self.blobs: dict[str, bytes] = {}
         self.trees: dict[str, dict[str, object]] = {}
         self.commit_trees: dict[str, str] = {}
+        self.commit_parents: dict[str, list[str]] = {}
         self.checks: list[dict[str, object]] = []
         self.next_check_id = 1000
         self.current_base = BASE_SHA
         self.current_head = HEAD_SHA
         self.current_ref = "main"
         self.current_state = "open"
+        self.current_merge = MERGE_SHA
+        self.current_head_ref = "feature"
+        self.current_head_repository = {"id": 222, "owner": {"login": "fork-owner"}}
+        self.run_attempt = RUN_ATTEMPT
+        self.run_path = ".github/workflows/ci.yml"
+        self.run_event = "pull_request"
+        self.run_status = "completed"
+        self.run_conclusion = "success"
+        self.run_head_sha = MERGE_SHA
+        self.run_pull_requests: list[dict[str, object]] = []
+        self.empty_check_get_barrier: threading.Barrier | None = None
+        self.empty_check_get_waiters = 0
+        self.check_post_barrier: threading.Barrier | None = None
+        self.check_total_override: int | None = None
+        self.lock = threading.Lock()
         self.jobs: list[dict[str, object]] = [
-            {"id": 1, "name": "mapping-contract", "status": "completed", "conclusion": "success"},
+            {
+                "id": 1,
+                "name": "mapping-contract",
+                "status": "completed",
+                "conclusion": "success",
+                "run_attempt": RUN_ATTEMPT,
+            },
             {
                 "id": 2,
                 "name": "negative-registry-contract",
                 "status": "completed",
                 "conclusion": "success",
+                "run_attempt": RUN_ATTEMPT,
             },
         ]
 
-    def add_tree(self, revision: str, files: dict[str, bytes]) -> None:
+    def add_tree(
+        self, revision: str, files: dict[str, bytes], *, parents: list[str] | None = None
+    ) -> None:
         tree: list[dict[str, object]] = []
         for path, contents in sorted(files.items()):
             object_id = hashlib.sha1(b"blob " + str(len(contents)).encode() + b"\0" + contents).hexdigest()
@@ -153,6 +180,7 @@ class FakeGitHubState:
             )
         tree_sha = hashlib.sha1(revision.encode()).hexdigest()
         self.commit_trees[revision] = tree_sha
+        self.commit_parents[revision] = list(parents or [])
         self.trees[tree_sha] = {"sha": tree_sha, "tree": tree, "truncated": False}
 
 
@@ -166,7 +194,7 @@ class FakeGitHubHandler(BaseHTTPRequestHandler):
         raw = self.rfile.read(length)
         return json.loads(raw) if raw else None
 
-    def _send(self, status: int, document: dict[str, object]) -> None:
+    def _send(self, status: int, document: object) -> None:
         raw = json.dumps(document).encode()
         self.send_response(status)
         self.send_header("Content-Type", "application/json")
@@ -195,8 +223,40 @@ class FakeGitHubHandler(BaseHTTPRequestHandler):
                         "ref": self.state.current_ref,
                         "repo": {"id": service.REPOSITORY_ID},
                     },
-                    "head": {"sha": self.state.current_head},
+                    "head": {
+                        "sha": self.state.current_head,
+                        "ref": self.state.current_head_ref,
+                        "repo": self.state.current_head_repository,
+                    },
+                    "merge_commit_sha": self.state.current_merge,
                 },
+            )
+            return
+        if method == "GET" and path == "/repos/backbay-labs/ambush/pulls":
+            query = urllib.parse.parse_qs(parsed.query)
+            page = int(query.get("page", ["1"])[0])
+            pulls: list[dict[str, object]] = []
+            if page == 1:
+                pulls.append(
+                    {
+                        "number": 17,
+                        "state": self.state.current_state,
+                        "base": {
+                            "sha": self.state.current_base,
+                            "ref": self.state.current_ref,
+                            "repo": {"id": service.REPOSITORY_ID},
+                        },
+                        "head": {
+                            "sha": self.state.current_head,
+                            "ref": self.state.current_head_ref,
+                            "repo": self.state.current_head_repository,
+                        },
+                        "merge_commit_sha": self.state.current_merge,
+                    }
+                )
+            self._send(
+                200,
+                pulls,
             )
             return
         commit_prefix = "/repos/backbay-labs/ambush/git/commits/"
@@ -206,7 +266,16 @@ class FakeGitHubHandler(BaseHTTPRequestHandler):
             if tree_sha is None:
                 self._send(404, {"message": "commit not found"})
             else:
-                self._send(200, {"sha": revision, "tree": {"sha": tree_sha}})
+                self._send(
+                    200,
+                    {
+                        "sha": revision,
+                        "tree": {"sha": tree_sha},
+                        "parents": [
+                            {"sha": parent} for parent in self.state.commit_parents[revision]
+                        ],
+                    },
+                )
             return
         tree_prefix = "/repos/backbay-labs/ambush/git/trees/"
         if method == "GET" and path.startswith(tree_prefix):
@@ -234,6 +303,24 @@ class FakeGitHubHandler(BaseHTTPRequestHandler):
                     },
                 )
             return
+        if method == "GET" and path == "/repos/backbay-labs/ambush/actions/runs/777":
+            self._send(
+                200,
+                {
+                    "id": 777,
+                    "run_attempt": self.state.run_attempt,
+                    "path": self.state.run_path,
+                    "event": self.state.run_event,
+                    "status": self.state.run_status,
+                    "conclusion": self.state.run_conclusion,
+                    "head_sha": self.state.run_head_sha,
+                    "head_branch": self.state.current_head_ref,
+                    "head_repository": self.state.current_head_repository,
+                    "repository": {"id": service.REPOSITORY_ID},
+                    "pull_requests": self.state.run_pull_requests,
+                },
+            )
+            return
         if (
             method == "GET"
             and path.startswith("/repos/backbay-labs/ambush/commits/")
@@ -241,10 +328,42 @@ class FakeGitHubHandler(BaseHTTPRequestHandler):
         ):
             head_sha = path.split("/")[-2]
             checks = [check for check in self.state.checks if check.get("head_sha") == head_sha]
-            self._send(200, {"total_count": len(checks), "check_runs": checks})
+            query = urllib.parse.parse_qs(parsed.query)
+            page = int(query.get("page", ["1"])[0])
+            barrier = self.state.empty_check_get_barrier
+            should_wait = False
+            if barrier is not None and page == 1 and not checks:
+                with self.state.lock:
+                    if self.state.empty_check_get_waiters < barrier.parties:
+                        self.state.empty_check_get_waiters += 1
+                        should_wait = True
+            if should_wait:
+                barrier.wait(timeout=5)
+            start = (page - 1) * 100
+            self._send(
+                200,
+                {
+                    "total_count": (
+                        len(checks)
+                        if self.state.check_total_override is None
+                        else self.state.check_total_override
+                    ),
+                    "check_runs": checks[start : start + 100],
+                },
+            )
             return
-        if method == "GET" and path == "/repos/backbay-labs/ambush/actions/runs/777/jobs":
-            self._send(200, {"total_count": len(self.state.jobs), "jobs": self.state.jobs})
+        if (
+            method == "GET"
+            and path
+            == f"/repos/backbay-labs/ambush/actions/runs/777/attempts/{self.state.run_attempt}/jobs"
+        ):
+            query = urllib.parse.parse_qs(parsed.query)
+            page = int(query.get("page", ["1"])[0])
+            start = (page - 1) * 100
+            self._send(
+                200,
+                {"total_count": len(self.state.jobs), "jobs": self.state.jobs[start : start + 100]},
+            )
             return
         if method == "POST" and path == "/repos/backbay-labs/ambush/check-runs":
             assert body is not None
@@ -253,6 +372,8 @@ class FakeGitHubHandler(BaseHTTPRequestHandler):
             created["app"] = {"id": APP_ID}
             self.state.next_check_id += 1
             self.state.checks.append(created)
+            if self.state.check_post_barrier is not None:
+                self.state.check_post_barrier.wait(timeout=5)
             self._send(201, created)
             return
         check_prefix = "/repos/backbay-labs/ambush/check-runs/"
@@ -318,11 +439,12 @@ class ServiceIntegrationTests(unittest.TestCase):
             f'negative_shell = {json.dumps(PINNED_SHELL)}\n',
             encoding="utf-8",
         )
-        self.transitions.write_text("schema_version = 1\n", encoding="utf-8")
+        self.transitions.write_text("schema_version = 2\n", encoding="utf-8")
         self.state = FakeGitHubState()
         base_files = _semantic_files({INVARIANT_A, INVARIANT_B}, {OMISSION_A})
         self.state.add_tree(BASE_SHA, base_files)
-        self.state.add_tree(HEAD_SHA, dict(base_files))
+        self.state.add_tree(HEAD_SHA, dict(base_files), parents=[BASE_SHA])
+        self.state.add_tree(MERGE_SHA, dict(base_files), parents=[BASE_SHA, HEAD_SHA])
         self.server = ThreadingHTTPServer(("127.0.0.1", 0), FakeGitHubHandler)
         self.server.state = self.state  # type: ignore[attr-defined]
         self.thread = threading.Thread(target=self.server.serve_forever, daemon=True)
@@ -336,6 +458,7 @@ class ServiceIntegrationTests(unittest.TestCase):
             policy_path=self.policy,
             transitions_path=self.transitions,
             port=0,
+            allow_insecure_loopback=True,
         )
         self.jwt_patch = mock.patch.object(service, "create_app_jwt", return_value="test.jwt.signature")
         self.jwt_patch.start()
@@ -356,7 +479,12 @@ class ServiceIntegrationTests(unittest.TestCase):
             "installation": {"id": 99},
             "pull_request": {
                 "base": {"sha": BASE_SHA, "ref": "main", "repo": {"id": service.REPOSITORY_ID}},
-                "head": {"sha": HEAD_SHA, "repo": {"id": 222}},
+                "head": {
+                    "sha": HEAD_SHA,
+                    "ref": self.state.current_head_ref,
+                    "repo": self.state.current_head_repository,
+                },
+                "merge_commit_sha": MERGE_SHA,
             },
         }
         document.update(changes)
@@ -365,13 +493,21 @@ class ServiceIntegrationTests(unittest.TestCase):
     def workflow_payload(
         self,
         *,
-        head_sha: str = HEAD_SHA,
+        head_sha: str = MERGE_SHA,
         base_sha: str = BASE_SHA,
         path: str = ".github/workflows/ci.yml",
         event: str = "pull_request",
         conclusion: str = "success",
+        run_attempt: int = RUN_ATTEMPT,
+        bind_api: bool = True,
         **changes: object,
     ) -> bytes:
+        if bind_api:
+            self.state.run_head_sha = head_sha
+            self.state.run_path = path
+            self.state.run_event = event
+            self.state.run_conclusion = conclusion
+            self.state.run_attempt = run_attempt
         document: dict[str, object] = {
             "action": "completed",
             "repository": {"id": service.REPOSITORY_ID, "full_name": service.REPOSITORY},
@@ -383,17 +519,10 @@ class ServiceIntegrationTests(unittest.TestCase):
                 "status": "completed",
                 "conclusion": conclusion,
                 "head_sha": head_sha,
-                "pull_requests": [
-                    {
-                        "number": 17,
-                        "base": {
-                            "sha": base_sha,
-                            "ref": "main",
-                            "repo": {"id": service.REPOSITORY_ID},
-                        },
-                        "head": {"sha": head_sha, "repo": {"id": 222}},
-                    }
-                ],
+                "run_attempt": run_attempt,
+                "head_branch": self.state.current_head_ref,
+                "head_repository": self.state.current_head_repository,
+                "pull_requests": [],
             },
         }
         document.update(changes)
@@ -420,20 +549,21 @@ class ServiceIntegrationTests(unittest.TestCase):
     def app_checks(self) -> list[dict[str, object]]:
         return [check for check in self.state.checks if check.get("app") == {"id": APP_ID}]
 
-    def test_pull_request_static_proof_leaves_exact_head_in_progress(self) -> None:
+    def test_pull_request_event_validates_but_never_writes_required_check(self) -> None:
         stdout = io.StringIO()
         stderr = io.StringIO()
         with contextlib.redirect_stdout(stdout), contextlib.redirect_stderr(stderr):
             status, response = self.handle()
 
-        self.assertEqual((status, response["status"]), (200, "in_progress"))
-        [check] = self.app_checks()
-        self.assertEqual(check["head_sha"], HEAD_SHA)
-        self.assertEqual(check["name"], service.CHECK_NAME)
-        self.assertEqual(check["status"], "in_progress")
-        self.assertNotIn("conclusion", check)
-        self.assertNotIn(INVARIANT_A, check["output"]["summary"])
-        self.assertNotIn(INVARIANT_B, check["output"]["summary"])
+        self.assertEqual((status, response["status"]), (200, "validated"))
+        self.assertEqual(self.app_checks(), [])
+        self.assertFalse(any(request[0] in {"PATCH"} for request in self.state.requests))
+        self.assertFalse(
+            any(
+                request[:2] == ("POST", "/repos/backbay-labs/ambush/check-runs")
+                for request in self.state.requests
+            )
+        )
         token_request = self.state.requests[0]
         self.assertEqual(token_request[:2], ("POST", "/app/installations/99/access_tokens"))
         self.assertEqual(
@@ -492,18 +622,18 @@ class ServiceIntegrationTests(unittest.TestCase):
         self.assertEqual((status, response["reason"]), (202, "stale-or-closed"))
         self.assertEqual(self.app_checks(), [])
 
-    def test_duplicate_delivery_updates_one_deterministic_app_check(self) -> None:
+    def test_duplicate_pull_request_delivery_remains_read_only(self) -> None:
         first = self.handle()
         second = self.handle()
 
-        self.assertEqual(first[1]["status"], "in_progress")
-        self.assertEqual(second[1]["status"], "in_progress")
-        self.assertEqual(len(self.app_checks()), 1)
+        self.assertEqual(first[1]["status"], "validated")
+        self.assertEqual(second[1]["status"], "validated")
+        self.assertEqual(self.app_checks(), [])
         creates = [request for request in self.state.requests if request[:2] == ("POST", "/repos/backbay-labs/ambush/check-runs")]
-        self.assertEqual(len(creates), 1)
+        self.assertEqual(creates, [])
 
-    def test_same_name_actions_check_is_ignored_for_app_owned_upsert(self) -> None:
-        external_id = f"ambush-assurance:{service.REPOSITORY_ID}:17:{BASE_SHA}:{HEAD_SHA}"
+    def test_same_name_actions_check_is_ignored_by_read_only_pr_event(self) -> None:
+        external_id = self.application._external_id(BASE_SHA, HEAD_SHA)
         self.state.checks.append(
             {
                 "id": 55,
@@ -518,38 +648,32 @@ class ServiceIntegrationTests(unittest.TestCase):
 
         status, response = self.handle()
 
-        self.assertEqual((status, response["status"]), (200, "in_progress"))
-        self.assertEqual(len(self.app_checks()), 1)
+        self.assertEqual((status, response["status"]), (200, "validated"))
+        self.assertEqual(len(self.app_checks()), 0)
         self.assertEqual(self.state.checks[0]["app"], {"id": 15368})
 
-    def test_semantic_removal_writes_failure_check_payload(self) -> None:
+    def test_semantic_removal_workflow_writes_no_required_check(self) -> None:
         self.state.add_tree(HEAD_SHA, _semantic_files({INVARIANT_A}, {OMISSION_A}))
-
-        status, response = self.handle()
-
-        self.assertEqual((status, response["conclusion"]), (200, "failure"))
-        [check] = self.app_checks()
-        self.assertEqual(check["status"], "completed")
-        self.assertEqual(check["conclusion"], "failure")
-        self.assertIn("failed closed", check["output"]["title"])
-        self.assertNotIn(INVARIANT_B, check["output"]["summary"])
-
-    def test_truncated_tree_fails_closed_on_exact_head(self) -> None:
-        self.state.trees[self.state.commit_trees[HEAD_SHA]]["truncated"] = True
-
-        status, response = self.handle()
-
-        self.assertEqual((status, response["conclusion"]), (200, "failure"))
-        [check] = self.app_checks()
-        self.assertEqual(check["head_sha"], HEAD_SHA)
-        self.assertEqual(
-            check["output"]["summary"],
-            "Exact base/head bytes did not satisfy the externally anchored assurance policy.",
+        self.state.add_tree(
+            MERGE_SHA,
+            _semantic_files({INVARIANT_A}, {OMISSION_A}),
+            parents=[BASE_SHA, HEAD_SHA],
         )
 
-    def test_exact_successful_workflow_and_two_jobs_promote_once(self) -> None:
-        self.handle()
+        status, response = self.handle_workflow()
 
+        self.assertEqual((status, response["status"]), (202, "blocked"))
+        self.assertEqual(self.app_checks(), [])
+
+    def test_truncated_tree_workflow_writes_no_required_check(self) -> None:
+        self.state.trees[self.state.commit_trees[HEAD_SHA]]["truncated"] = True
+
+        status, response = self.handle_workflow()
+
+        self.assertEqual((status, response["status"]), (202, "blocked"))
+        self.assertEqual(self.app_checks(), [])
+
+    def test_exact_successful_workflow_and_two_jobs_promote_once(self) -> None:
         first_status, first = self.handle_workflow()
         second_status, second = self.handle_workflow()
 
@@ -566,30 +690,34 @@ class ServiceIntegrationTests(unittest.TestCase):
         ]
         self.assertEqual(len(creates), 1)
 
-    def test_workflow_run_without_prior_static_pr_check_cannot_create_success(self) -> None:
+    def test_workflow_before_pull_request_creates_success_and_late_pr_cannot_demote(self) -> None:
         status, response = self.handle_workflow()
 
-        self.assertEqual((status, response["reason"]), (202, "static-check-missing"))
-        self.assertEqual(self.app_checks(), [])
+        self.assertEqual((status, response["conclusion"]), (200, "success"))
+        [check] = self.app_checks()
+        before = dict(check)
 
-    def test_wrong_workflow_run_event_or_head_cannot_promote_pending_check(self) -> None:
-        self.handle()
+        pr_status, pr_response = self.handle()
+
+        self.assertEqual((pr_status, pr_response["status"]), (200, "validated"))
+        self.assertEqual(self.app_checks(), [before])
+
+    def test_wrong_workflow_run_event_or_head_cannot_create_required_check(self) -> None:
         cases = [
-            self.workflow_payload(path=".github/workflows/forged.yml"),
-            self.workflow_payload(event="push"),
-            self.workflow_payload(head_sha="c" * 40),
+            {"path": ".github/workflows/forged.yml"},
+            {"event": "push"},
+            {"head_sha": "c" * 40},
         ]
 
-        for body in cases:
-            with self.subTest(body=body):
+        for arguments in cases:
+            with self.subTest(arguments=arguments):
+                self.state.checks.clear()
+                body = self.workflow_payload(**arguments)
                 status, response = self.handle_workflow(body)
-                self.assertEqual((status, response["status"]), (202, "ignored"))
+                self.assertEqual((status, response["status"]), (202, "blocked"))
+                self.assertEqual(self.app_checks(), [])
 
-        [check] = self.app_checks()
-        self.assertEqual(check["status"], "in_progress")
-        self.assertNotIn("conclusion", check)
-
-    def test_successful_run_with_missing_duplicate_or_skipped_gate_job_fails(self) -> None:
+    def test_successful_run_with_missing_duplicate_or_skipped_gate_job_writes_nothing(self) -> None:
         cases = [
             [self.state.jobs[0]],
             [self.state.jobs[0], dict(self.state.jobs[0]), self.state.jobs[1]],
@@ -598,49 +726,336 @@ class ServiceIntegrationTests(unittest.TestCase):
         for jobs in cases:
             with self.subTest(jobs=jobs):
                 self.state.checks.clear()
-                self.handle()
                 self.state.jobs = jobs
                 status, response = self.handle_workflow()
-                self.assertEqual((status, response["conclusion"]), (200, "failure"))
-                [check] = self.app_checks()
-                self.assertEqual(check["conclusion"], "failure")
+                self.assertEqual((status, response["status"]), (202, "blocked"))
+                self.assertEqual(self.app_checks(), [])
 
-    def test_exact_workflow_failure_or_cancellation_fails_external_check(self) -> None:
+    def test_exact_workflow_failure_or_cancellation_writes_no_external_check(self) -> None:
         for conclusion in ("failure", "cancelled"):
             with self.subTest(conclusion=conclusion):
                 self.state.checks.clear()
-                self.handle()
                 status, response = self.handle_workflow(
                     self.workflow_payload(conclusion=conclusion)
                 )
-                self.assertEqual((status, response["conclusion"]), (200, "failure"))
-                [check] = self.app_checks()
-                self.assertEqual(check["conclusion"], "failure")
+                self.assertEqual((status, response["status"]), (202, "blocked"))
+                self.assertEqual(self.app_checks(), [])
 
-    def test_synchronize_new_head_invalidates_old_success(self) -> None:
-        self.handle()
+    def test_failed_redelivery_never_demotes_existing_success(self) -> None:
+        self.handle_workflow()
+        [success] = self.app_checks()
+        writes_before = [
+            request
+            for request in self.state.requests
+            if request[0] == "PATCH"
+            or request[:2] == ("POST", "/repos/backbay-labs/ambush/check-runs")
+        ]
+
+        status, response = self.handle_workflow(self.workflow_payload(conclusion="failure"))
+
+        writes_after = [
+            request
+            for request in self.state.requests
+            if request[0] == "PATCH"
+            or request[:2] == ("POST", "/repos/backbay-labs/ambush/check-runs")
+        ]
+        self.assertEqual((status, response["status"]), (202, "blocked"))
+        self.assertEqual(self.app_checks(), [success])
+        self.assertEqual(writes_after, writes_before)
+
+    def test_failed_workflow_then_delayed_pr_still_has_no_required_check(self) -> None:
+        workflow_status, workflow_response = self.handle_workflow(
+            self.workflow_payload(conclusion="failure")
+        )
+        pr_status, pr_response = self.handle()
+
+        self.assertEqual((workflow_status, workflow_response["status"]), (202, "blocked"))
+        self.assertEqual((pr_status, pr_response["status"]), (200, "validated"))
+        self.assertEqual(self.app_checks(), [])
+
+    def test_attempt_specific_jobs_reject_mixed_attempt_inventory_without_write(self) -> None:
+        self.state.jobs[1]["run_attempt"] = RUN_ATTEMPT - 1
+
+        status, response = self.handle_workflow()
+
+        self.assertEqual((status, response["status"]), (202, "blocked"))
+        self.assertEqual(self.app_checks(), [])
+        jobs_requests = [
+            request[1]
+            for request in self.state.requests
+            if "/actions/runs/777/" in request[1] and request[1].endswith("jobs?per_page=100&page=1")
+        ]
+        self.assertEqual(
+            jobs_requests,
+            [
+                f"/repos/backbay-labs/ambush/actions/runs/777/attempts/{RUN_ATTEMPT}/jobs"
+                "?per_page=100&page=1"
+            ],
+        )
+
+    def test_attempt_specific_jobs_paginate_beyond_100(self) -> None:
+        filler = [
+            {
+                "id": 1000 + index,
+                "name": f"optional-{index}",
+                "status": "completed",
+                "conclusion": "success",
+                "run_attempt": RUN_ATTEMPT,
+            }
+            for index in range(101)
+        ]
+        self.state.jobs = [self.state.jobs[0], self.state.jobs[1], *filler]
+
+        status, response = self.handle_workflow()
+
+        self.assertEqual((status, response["conclusion"]), (200, "success"))
+        job_pages = [
+            urllib.parse.parse_qs(urllib.parse.urlparse(request[1]).query).get("page")
+            for request in self.state.requests
+            if request[0] == "GET" and "/attempts/2/jobs?" in request[1]
+        ]
+        self.assertEqual(job_pages, [["1"], ["2"]])
+
+    def test_payload_attempt_must_match_exact_queried_run_attempt(self) -> None:
+        body = self.workflow_payload(run_attempt=RUN_ATTEMPT - 1, bind_api=False)
+
+        status, response = self.handle_workflow(body)
+
+        self.assertEqual((status, response["status"]), (202, "blocked"))
+        self.assertEqual(self.app_checks(), [])
+
+    def test_fork_run_with_empty_pull_request_array_resolves_live_pr(self) -> None:
+        body = self.workflow_payload()
+        self.assertEqual(json.loads(body)["workflow_run"]["pull_requests"], [])
+
+        status, response = self.handle_workflow(body)
+
+        self.assertEqual((status, response["conclusion"]), (200, "success"))
+        pull_queries = [
+            request[1]
+            for request in self.state.requests
+            if request[0] == "GET" and request[1].startswith("/repos/backbay-labs/ambush/pulls?")
+        ]
+        self.assertTrue(pull_queries)
+        decoded = urllib.parse.parse_qs(urllib.parse.urlparse(pull_queries[0]).query)
+        self.assertEqual(decoded["head"], ["fork-owner:feature"])
+        self.assertEqual(decoded["base"], ["main"])
+
+    def test_merge_commit_parent_or_protected_blob_mismatch_never_writes(self) -> None:
+        cases = ("parents", "protected-blob")
+        for case in cases:
+            with self.subTest(case=case):
+                self.state.checks.clear()
+                if case == "parents":
+                    self.state.commit_parents[MERGE_SHA] = [BASE_SHA, "c" * 40]
+                else:
+                    files = _semantic_files({INVARIANT_A, INVARIANT_B}, {OMISSION_A})
+                    files[".github/workflows/ci.yml"] += b"\n# merge-only mutation\n"
+                    self.state.add_tree(MERGE_SHA, files, parents=[BASE_SHA, HEAD_SHA])
+
+                status, response = self.handle_workflow()
+
+                self.assertEqual((status, response["status"]), (202, "blocked"))
+                self.assertEqual(self.app_checks(), [])
+                self.state.add_tree(
+                    MERGE_SHA,
+                    _semantic_files({INVARIANT_A, INVARIANT_B}, {OMISSION_A}),
+                    parents=[BASE_SHA, HEAD_SHA],
+                )
+
+    def test_same_name_actions_check_is_irrelevant_to_successful_workflow(self) -> None:
+        external_id = self.application._external_id(BASE_SHA, HEAD_SHA)
+        self.state.checks.append(
+            {
+                "id": 55,
+                "name": service.CHECK_NAME,
+                "external_id": external_id,
+                "head_sha": HEAD_SHA,
+                "app": {"id": 15368},
+                "status": "completed",
+                "conclusion": "success",
+            }
+        )
+
+        status, response = self.handle_workflow()
+
+        self.assertEqual((status, response["conclusion"]), (200, "success"))
+        self.assertEqual(len(self.app_checks()), 1)
+        self.assertEqual(self.state.checks[0]["app"], {"id": 15368})
+
+    def test_check_inventory_paginates_beyond_100_and_reuses_exact_app_success(self) -> None:
+        external_id = self.application._external_id(BASE_SHA, HEAD_SHA)
+        for check_id in range(1, 102):
+            self.state.checks.append(
+                {
+                    "id": check_id,
+                    "name": service.CHECK_NAME,
+                    "external_id": external_id,
+                    "head_sha": HEAD_SHA,
+                    "app": {"id": 15368},
+                    "status": "completed",
+                    "conclusion": "success",
+                }
+            )
+        self.state.checks.append(
+            {
+                "id": 500,
+                "name": service.CHECK_NAME,
+                "external_id": external_id,
+                "head_sha": HEAD_SHA,
+                "app": {"id": APP_ID},
+                "status": "completed",
+                "conclusion": "success",
+            }
+        )
+
+        status, response = self.handle_workflow()
+
+        self.assertEqual((status, response["conclusion"]), (200, "success"))
+        creates = [
+            request
+            for request in self.state.requests
+            if request[:2] == ("POST", "/repos/backbay-labs/ambush/check-runs")
+        ]
+        self.assertEqual(creates, [])
+        pages = [
+            urllib.parse.parse_qs(urllib.parse.urlparse(request[1]).query).get("page")
+            for request in self.state.requests
+            if request[0] == "GET" and request[1].endswith("check-runs?check_name=ambush-external-assurance&filter=all&per_page=100&page=2")
+        ]
+        self.assertEqual(pages, [["2"]])
+
+    def test_check_total_count_mismatch_fails_without_write(self) -> None:
+        self.state.check_total_override = 1
+
+        status, response = self.handle_workflow()
+
+        self.assertEqual((status, response["status"]), (202, "blocked"))
+        self.assertEqual(self.app_checks(), [])
+
+    def test_valid_success_converges_every_exact_app_owned_duplicate(self) -> None:
+        external_id = self.application._external_id(BASE_SHA, HEAD_SHA)
+        self.state.checks.extend(
+            [
+                {
+                    "id": 501,
+                    "name": service.CHECK_NAME,
+                    "external_id": external_id,
+                    "head_sha": HEAD_SHA,
+                    "app": {"id": APP_ID},
+                    "status": "completed",
+                    "conclusion": "failure",
+                },
+                {
+                    "id": 502,
+                    "name": service.CHECK_NAME,
+                    "external_id": external_id,
+                    "head_sha": HEAD_SHA,
+                    "app": {"id": APP_ID},
+                    "status": "in_progress",
+                },
+            ]
+        )
+
+        status, response = self.handle_workflow()
+
+        self.assertEqual((status, response["conclusion"]), (200, "success"))
+        self.assertTrue(
+            all(
+                check.get("status") == "completed" and check.get("conclusion") == "success"
+                for check in self.app_checks()
+            )
+        )
+        patched_ids = {
+            int(urllib.parse.urlparse(request[1]).path.rsplit("/", 1)[-1])
+            for request in self.state.requests
+            if request[0] == "PATCH"
+        }
+        self.assertEqual(patched_ids, {501, 502})
+
+    def test_concurrent_success_creates_only_identical_successes_and_converges_duplicates(self) -> None:
+        self.state.empty_check_get_barrier = threading.Barrier(2)
+        self.state.check_post_barrier = threading.Barrier(2)
+        results: list[tuple[int, dict[str, object]]] = []
+        errors: list[BaseException] = []
+
+        def deliver() -> None:
+            try:
+                results.append(self.handle_workflow())
+            except BaseException as error:  # pragma: no cover - surfaced by assertion
+                errors.append(error)
+
+        threads = [threading.Thread(target=deliver) for _ in range(2)]
+        for thread in threads:
+            thread.start()
+        for thread in threads:
+            thread.join(timeout=10)
+
+        self.assertFalse(any(thread.is_alive() for thread in threads))
+        self.assertEqual(errors, [])
+        self.assertEqual(
+            sorted((status, response.get("conclusion")) for status, response in results),
+            [(200, "success"), (200, "success")],
+        )
+        self.assertEqual(len(self.app_checks()), 2)
+        external_ids = {check.get("external_id") for check in self.app_checks()}
+        self.assertEqual(external_ids, {self.application._external_id(BASE_SHA, HEAD_SHA)})
+        self.assertTrue(
+            all(
+                check.get("status") == "completed" and check.get("conclusion") == "success"
+                for check in self.app_checks()
+            )
+        )
+
+    def test_external_identity_is_pr_independent_and_policy_digest_bound(self) -> None:
+        external_id = self.application._external_id(BASE_SHA, HEAD_SHA)
+
+        self.assertNotIn(":17:", external_id)
+        self.assertEqual(
+            external_id,
+            f"ambush-assurance:v2:{service.REPOSITORY_ID}:{BASE_SHA}:{HEAD_SHA}:"
+            f"{hashlib.sha256(self.policy.read_bytes()).hexdigest()}",
+        )
+
+    def test_delivery_id_is_log_metadata_not_correctness_authority(self) -> None:
+        body = self.workflow_payload()
+        headers = self.headers(
+            body,
+            **{"x-github-event": "workflow_run", "x-github-delivery": ""},
+        )
+
+        status, response = self.application.handle_webhook(headers, body)
+
+        self.assertEqual((status, response["conclusion"]), (200, "success"))
+
+    def test_synchronize_new_head_preserves_old_commit_success_and_writes_nothing(self) -> None:
         self.handle_workflow()
         old_check = self.app_checks()[0]
         self.assertEqual(old_check["conclusion"], "success")
 
         new_head = "c" * 40
-        self.state.add_tree(new_head, _semantic_files({INVARIANT_A, INVARIANT_B}, {OMISSION_A}))
+        new_merge = "e" * 40
+        new_files = _semantic_files({INVARIANT_A, INVARIANT_B}, {OMISSION_A})
+        self.state.add_tree(new_head, new_files, parents=[BASE_SHA])
+        self.state.add_tree(new_merge, new_files, parents=[BASE_SHA, new_head])
         self.state.current_head = new_head
+        self.state.current_merge = new_merge
         new_payload = self.payload(
             pull_request={
                 "base": {"sha": BASE_SHA, "ref": "main", "repo": {"id": service.REPOSITORY_ID}},
-                "head": {"sha": new_head, "repo": {"id": 222}},
+                "head": {
+                    "sha": new_head,
+                    "ref": self.state.current_head_ref,
+                    "repo": self.state.current_head_repository,
+                },
+                "merge_commit_sha": new_merge,
             }
         )
 
         status, response = self.handle(new_payload, self.headers(new_payload))
 
-        self.assertEqual((status, response["status"]), (200, "in_progress"))
-        self.assertEqual(len(self.app_checks()), 2)
-        new_checks = [check for check in self.app_checks() if check.get("head_sha") == new_head]
-        self.assertEqual(len(new_checks), 1)
-        self.assertEqual(new_checks[0]["status"], "in_progress")
-        self.assertNotIn("conclusion", new_checks[0])
+        self.assertEqual((status, response["status"]), (200, "validated"))
+        self.assertEqual(self.app_checks(), [old_check])
 
     def test_application_caps_signed_webhook_body_before_github_api(self) -> None:
         body = b"x" * 33
@@ -728,6 +1143,30 @@ class HealthHandlerTests(unittest.TestCase):
 
         self.assertEqual(response.limit, 33)
         self.assertEqual(urlopen.call_args.kwargs["timeout"], 20)
+
+    def test_github_api_rejects_remote_http_and_requires_explicit_loopback_mode(self) -> None:
+        def config(api_url: str, *, allow_loopback: bool = False) -> service.Config:
+            return service.Config(
+                app_id=APP_ID,
+                webhook_secret=WEBHOOK_SECRET,
+                private_key_pem=TEST_RSA_PRIVATE_KEY,
+                api_url=api_url,
+                policy_path=Path("policy.toml"),
+                transitions_path=Path("transitions.toml"),
+                port=8080,
+                allow_insecure_loopback=allow_loopback,
+            )
+
+        with mock.patch.object(service.urllib.request, "urlopen") as urlopen:
+            with self.assertRaisesRegex(service.ServiceError, "must use HTTPS"):
+                service.GitHubApi(config("http://github.example.test"))
+            with self.assertRaisesRegex(service.ServiceError, "must use HTTPS"):
+                service.GitHubApi(config("http://127.0.0.1:8080"))
+            with self.assertRaisesRegex(service.ServiceError, "must use HTTPS"):
+                service.GitHubApi(config("http://localhost.evil:8080", allow_loopback=True))
+            service.GitHubApi(config("http://127.0.0.1:8080", allow_loopback=True))
+
+        urlopen.assert_not_called()
 
 
 class CryptoDifferentialTests(unittest.TestCase):

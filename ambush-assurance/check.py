@@ -57,6 +57,7 @@ class Policy:
     reserved_check_contexts: tuple[bytes, ...]
     minimum: SemanticSets
     execution: "ExecutionPolicy"
+    policy_digest: str
 
 
 @dataclasses.dataclass(frozen=True)
@@ -79,8 +80,10 @@ class ExecutionPolicy:
 class Transition:
     transition_id: str
     repository_id: int
-    pull_request: int
+    pull_request: int | None
     base_commit: str
+    head_commit: str
+    policy_digest: str
     expires_at: dt.datetime
     remove_invariants: frozenset[str]
     add_invariants: frozenset[str]
@@ -278,7 +281,8 @@ def _required_table(document: Mapping[str, object], key: str, label: str) -> Map
 
 
 def load_policy(path: Path) -> Policy:
-    document = _load_toml_bytes(path.read_bytes(), os.fspath(path))
+    policy_bytes = path.read_bytes()
+    document = _load_toml_bytes(policy_bytes, os.fspath(path))
     if document.get("schema_version") != 1:
         raise _fail("external policy schema_version must equal 1")
     repository = document.get("repository")
@@ -381,6 +385,7 @@ def load_policy(path: Path) -> Policy:
             negative_command=negative_command,
             negative_shell=negative_shell,
         ),
+        policy_digest=hashlib.sha256(policy_bytes).hexdigest(),
     )
 
 
@@ -401,14 +406,14 @@ def _utc_timestamp(value: object, label: str) -> dt.datetime:
 
 def load_transitions(path: Path) -> tuple[Transition, ...]:
     document = _load_toml_bytes(path.read_bytes(), os.fspath(path))
-    if document.get("schema_version") != 1:
-        raise _fail("transition policy schema_version must equal 1")
+    if document.get("schema_version") != 2:
+        raise _fail("transition policy schema_version must equal 2")
     raw_transitions = document.get("transition", [])
     if not isinstance(raw_transitions, list):
         raise _fail("transition policy transition must be an array of tables")
     transitions: list[Transition] = []
     seen_ids: set[str] = set()
-    seen_targets: set[tuple[int, int, str]] = set()
+    seen_targets: set[tuple[int, str, str, str]] = set()
     for index, raw in enumerate(raw_transitions):
         label = f"transition[{index}]"
         if not isinstance(raw, dict):
@@ -417,6 +422,8 @@ def load_transitions(path: Path) -> tuple[Transition, ...]:
         repository_id = raw.get("repository_id")
         pull_request = raw.get("pull_request")
         base_commit = raw.get("base_commit")
+        head_commit = raw.get("head_commit")
+        policy_digest = raw.get("policy_digest")
         reason = raw.get("reason")
         review = raw.get("review")
         if not isinstance(transition_id, str) or not transition_id:
@@ -426,24 +433,35 @@ def load_transitions(path: Path) -> tuple[Transition, ...]:
         seen_ids.add(transition_id)
         if not isinstance(repository_id, int) or isinstance(repository_id, bool) or repository_id <= 0:
             raise _fail(f"{label}.repository_id must be a positive integer")
-        if not isinstance(pull_request, int) or isinstance(pull_request, bool) or pull_request <= 0:
-            raise _fail(f"{label}.pull_request must be a positive integer")
+        if pull_request is not None and (
+            not isinstance(pull_request, int)
+            or isinstance(pull_request, bool)
+            or pull_request <= 0
+        ):
+            raise _fail(f"{label}.pull_request, when present, must be a positive audit integer")
         if not isinstance(base_commit, str):
             raise _fail(f"{label}.base_commit must be a full commit SHA")
         base_commit = _require_sha(base_commit, f"{label}.base_commit")
+        if not isinstance(head_commit, str):
+            raise _fail(f"{label}.head_commit must be a full commit SHA")
+        head_commit = _require_sha(head_commit, f"{label}.head_commit")
+        if not isinstance(policy_digest, str) or not HEX_SHA256.fullmatch(policy_digest):
+            raise _fail(f"{label}.policy_digest must be a lowercase SHA-256 digest")
         if not isinstance(reason, str) or not reason.strip():
             raise _fail(f"{label}.reason must be non-empty review prose")
         if not isinstance(review, str) or not review.strip():
             raise _fail(f"{label}.review must name an external review record")
-        key = (repository_id, pull_request, base_commit)
+        key = (repository_id, base_commit, head_commit, policy_digest)
         if key in seen_targets:
-            raise _fail(f"multiple transitions target repository/PR/base tuple {key}")
+            raise _fail(f"multiple transitions target repository/base/head/policy tuple {key}")
         seen_targets.add(key)
         transition = Transition(
             transition_id=transition_id,
             repository_id=repository_id,
             pull_request=pull_request,
             base_commit=base_commit,
+            head_commit=head_commit,
+            policy_digest=policy_digest,
             expires_at=_utc_timestamp(raw.get("expires_at"), f"{label}.expires_at"),
             remove_invariants=frozenset(
                 _string_list(raw.get("remove_invariants", []), f"{label}.remove_invariants")
@@ -690,19 +708,21 @@ def _select_transition(
     transitions: Sequence[Transition],
     *,
     repository_id: int,
-    pull_request: int,
     base_commit: str,
+    head_commit: str,
+    policy_digest: str,
     now: dt.datetime,
 ) -> Transition | None:
     matches = [
         transition
         for transition in transitions
         if transition.repository_id == repository_id
-        and transition.pull_request == pull_request
         and transition.base_commit == base_commit
+        and transition.head_commit == head_commit
+        and transition.policy_digest == policy_digest
     ]
     if len(matches) > 1:
-        raise _fail("multiple trusted transitions match this repository/PR/base tuple")
+        raise _fail("multiple trusted transitions match this repository/base/head/policy tuple")
     if not matches:
         return None
     transition = matches[0]
@@ -751,8 +771,9 @@ def verify_snapshots(
     transition = _select_transition(
         transitions,
         repository_id=repository_id,
-        pull_request=pull_request,
         base_commit=base.revision,
+        head_commit=candidate.revision,
+        policy_digest=policy.policy_digest,
         now=now,
     )
 
