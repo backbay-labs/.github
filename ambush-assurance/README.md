@@ -70,18 +70,17 @@ App-pinned rule.
 PEM/DER parser and RS256 GitHub App JWT signer. It:
 
 - verifies `X-Hub-Signature-256` with a constant-time HMAC comparison;
-- accepts only `pull_request` `opened`, `reopened`, and `synchronize` deliveries
-  for repository ID `1205258890` targeting `main`;
-- treats PR deliveries as read-only validation: they never create, patch,
-  complete, fail, or demote the required context;
+- subscribes only to `workflow_run`; redundant `pull_request` deliveries are
+  not accepted because they cannot issue the proof and would spend installation
+  API quota without changing enforcement;
 - validates the RSA key and signs a JWT during startup, then uses the hardened
   API client to require `GET /app` to return the configured App ID before
   reporting ready;
 - disables environment proxies, rejects redirects, pins the final response
   origin, bounds response bodies, and permits plaintext API traffic only to an
   explicitly enabled literal loopback test host;
-- refetches the PR and requires its current base/head/test-merge SHAs to equal
-  immutable GitHub objects before logging validation;
+- resolves the live PR from the exact workflow run and requires its current
+  base/head/test-merge SHAs to equal immutable GitHub objects;
 - requires the candidate's entire CI workflow to equal the separately reviewed
   canonical bytes and both executable-mode `100755` scripts to match their
   external SHA-256 pins. A policy-hash edit alone cannot approve altered YAML;
@@ -108,32 +107,68 @@ PEM/DER parser and RS256 GitHub App JWT signer. It:
 - fully paginates check runs, selects only the exact name/external-ID/App-ID
   tuple, ignores same-name Actions checks, and converges concurrent App-owned
   duplicates to the same success state;
-- bounds concurrent connections plus header/body/write deadlines, and shares
-  one deadline/API-call/response-byte/tree-entry/blob/decoded-byte work budget
-  across each webhook;
+- admits at most 16 connection workers with one-second header, two-second body,
+  and two-second write deadlines. At saturation it evicts the oldest incomplete
+  request before admitting a newer connection, so replenished slow headers
+  cannot monopolize every slot;
+- verifies HMAC and JSON shape in the bounded I/O worker, then enqueues at most
+  16 accepted deliveries for exactly two expensive verifier workers. A `202`
+  means bounded in-process queue acceptance, not successful assurance;
+- deduplicates the exact run-ID/attempt while pending and permits at most two
+  queued-or-active items per signed head-repository ID. One noisy fork therefore
+  cannot fill the global queue; an unrelated head progresses when either bounded
+  verifier finishes its current item;
+- shares one deadline/API-call/response-byte/tree-entry/blob/decoded-byte work
+  budget across each verification. The API-call ceiling is 96: the fake
+  end-to-end success path uses exactly 25 requests, retaining more than
+  threefold headroom without the previous 512-call exhaustion surface;
+- requires valid `core` rate-limit resource/limit/remaining/reset headers on
+  every GitHub response. Only installation-token responses update the pinned
+  installation's conservative counter; App-JWT startup and token-mint buckets
+  cannot poison it. Token fingerprints are reference-counted only while an
+  event uses them and are removed in `finally`. Requests stop before the
+  installation's authoritative remaining count crosses the 1,000-request
+  reserve;
 - exposes unauthenticated liveness at `GET /healthz` and authenticated-startup
   readiness state at `GET /readyz`, without reading candidate data.
 
-The service is stateless and remote-monotone. Event order, delivery IDs,
-restarts, and same-head PR redeliveries cannot demote a success because PR and
-invalid workflow events never write. Concurrent successful deliveries may
+The service is stateless and remote-monotone. Event order, delivery IDs, and
+restarts cannot demote a success because invalid workflow events never write.
+Concurrent successful deliveries may
 create duplicate checks, but every such check is an identical success and a
 valid redelivery converges all exact App-owned duplicates.
 
-The production envelope admits at most two active request workers. Each GitHub
-response is capped at 8 MiB; one webhook is capped at 24 MiB of aggregate API
-responses, 25,000 recursive tree entries, 512 decoded blobs, and 8 MiB of
-decoded blob bytes. The 2026-08-15 Ambush `main` tree was 3,938 entries and its
-recursive-tree response was 1,088,054 bytes, so the entry and single-response
-caps retain more than sixfold and sevenfold observed headroom respectively.
-Deploy with at least 512 MiB memory; smaller containers are outside this
-reviewed concurrency/resource envelope.
+The production envelope separates 16 cheap I/O workers from exactly two
+expensive verification workers and 16 queued verifications. Each GitHub
+response is capped at 8 MiB; one verification is capped at 24 MiB of aggregate
+API responses, 25,000 tree entries across all snapshots, 512 decoded blobs, and
+8 MiB of decoded blob bytes. The 2026-08-15 Ambush `main` tree was 3,938 entries
+and its recursive-tree response was 1,088,054 bytes. Three base/head/test-merge
+snapshots consume 11,814 observed entries, so the aggregate entry cap retains
+more than twofold headroom. Three observed tree responses consume 3,264,162
+bytes, so the aggregate response cap retains more than sevenfold headroom; the
+single-response cap also retains more than sevenfold headroom. Deploy with at
+least 512 MiB memory; smaller containers are outside this reviewed concurrency
+and queue envelope.
+
+GitHub App installation rate limits have a documented minimum of 5,000 requests
+per hour. The 1,000-request reserve is one fifth of that minimum and is enforced
+from GitHub's response headers rather than only process-local event counts. See
+[GitHub REST rate limits](https://docs.github.com/en/rest/using-the-rest-api/rate-limits-for-the-rest-api?apiVersion=2022-11).
+
+GitHub expects a 2xx webhook response within roughly 10 seconds and does not
+automatically redeliver failures. The I/O path therefore returns `202` only
+after bounded queue admission. A full queue, crash, or outage stays fail-closed
+and requires an operator to use GitHub's recent-delivery redelivery UI/API; the
+required check remains absent until a delivery is reprocessed. See
+[handling failed webhook deliveries](https://docs.github.com/en/webhooks/using-webhooks/handling-failed-webhook-deliveries).
 
 The branch rule pins the generation-specific required context to this App's
 numeric ID, so an old generation or forged same-name Actions check is
 irrelevant. The generation digest binds exact `policy.toml`, `transitions.toml`,
-`check.py`, `service.py`, `generation.py`, canonical workflow bytes,
-`Dockerfile`, `.dockerignore`, `railway.toml`, and the GitHub App manifest. The
+`check.py`, `service.py`, `generation.py`, canonical workflow bytes, both
+executable ruleset/branch-protection renderers, `Dockerfile`, `.dockerignore`,
+`railway.toml`, and the GitHub App manifest. The
 Docker image copies the deployment files it hashes and executes
 `generation_digest()` during the build, so a real ignored/missing generation
 input fails the image build and local rendering matches deployed derivation.
@@ -143,9 +178,10 @@ Python image index digest, runs as UID/GID 65534, and installs no packages.
 
 Runtime variables are `GITHUB_APP_ID`, `GITHUB_WEBHOOK_SECRET`, and
 `GITHUB_APP_PRIVATE_KEY`; Railway supplies `PORT`. The private key may contain
-literal newlines or escaped `\n`. `GITHUB_API_URL` exists only for GitHub
-Enterprise/fake-server testing and defaults to `https://api.github.com`. The
-service rejects non-HTTPS API URLs; HTTP is available only with the explicit
+literal newlines or escaped `\n`. `GITHUB_API_URL` defaults to
+`https://api.github.com` and is a GitHub.com/fake-server test hook; GitHub
+Enterprise base paths are not supported. The service rejects non-HTTPS API
+URLs; HTTP is available only with the explicit
 `ASSURANCE_ALLOW_INSECURE_LOOPBACK_TESTS=1` test switch and a literal loopback
 host.
 
@@ -217,15 +253,16 @@ The suite constructs temporary Git repositories and covers:
 - the 59-invariant/5-omission external reference and workflow safety contract.
 
 It also runs a fake GitHub HTTP service and covers invalid signatures,
-repository/event/action/base/head binding, stale deliveries, sequential
-idempotence, PR-event read-only behavior, an Actions App same-name check, wrong
+repository/event/action/base/head binding, sequential idempotence, ignored
+non-workflow events, an Actions App same-name check, wrong
 workflow/head/run-event rejection, exact-attempt two-job success, missing/
 duplicate/skipped/mixed-attempt job rejection, workflow failure/cancel with no
-write, workflow-before-PR delivery, real fork payloads with an empty PR array,
+write, workflow-before-any-other-event delivery, real fork payloads with an empty PR array,
 test-merge parent/blob binding, check/job pagination beyond 100, synchronized
 duplicate creation, redirect/proxy rejection, request-work exhaustion,
-transition expiry during publication, generation rotation, and truncated-tree
-fail-closed behavior. Crypto
+transition expiry during publication, generation rotation, installation-scoped
+rate-limit headers/reserve, replenished slow-header eviction, bounded post-HMAC
+queue admission/shutdown, and truncated-tree fail-closed behavior. Crypto
 tests generate both PKCS#1 and PKCS#8 RSA keys, verify emitted JWT signatures
 with system OpenSSL, reject malformed DER, wrong algorithms, and small keys,
 and require the signed startup identity to match `GET /app`.

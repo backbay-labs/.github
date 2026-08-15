@@ -2,7 +2,6 @@
 .github
 ambush-assurance/__pycache__
 ambush-assurance/tests
-ambush-assurance/rulesets
 ambush-assurance/README.md
 ambush-assurance/RULESETS.md
 **/*.pyc

@@ -152,6 +152,10 @@ class FakeGitHubState:
         self.run_head_sha = HEAD_SHA
         self.run_pull_requests: list[dict[str, object]] = []
         self.api_app_id = APP_ID
+        self.rate_limit_resource: str | None = "core"
+        self.rate_limit_limit: int | str | None = 5_000
+        self.rate_limit_remaining: int | str | None = 4_999
+        self.rate_limit_reset: int | str | None = int(time.time()) + 3_600
         self.empty_check_get_barrier: threading.Barrier | None = None
         self.empty_check_get_waiters = 0
         self.check_post_barrier: threading.Barrier | None = None
@@ -209,6 +213,14 @@ class FakeGitHubHandler(BaseHTTPRequestHandler):
         self.send_response(status)
         self.send_header("Content-Type", "application/json")
         self.send_header("Content-Length", str(len(raw)))
+        if self.state.rate_limit_resource is not None:
+            self.send_header("X-RateLimit-Resource", self.state.rate_limit_resource)
+        if self.state.rate_limit_limit is not None:
+            self.send_header("X-RateLimit-Limit", str(self.state.rate_limit_limit))
+        if self.state.rate_limit_remaining is not None:
+            self.send_header("X-RateLimit-Remaining", str(self.state.rate_limit_remaining))
+        if self.state.rate_limit_reset is not None:
+            self.send_header("X-RateLimit-Reset", str(self.state.rate_limit_reset))
         self.end_headers()
         self.wfile.write(raw)
 
@@ -485,6 +497,7 @@ class ServiceIntegrationTests(unittest.TestCase):
         self.state.requests.clear()
 
     def tearDown(self) -> None:
+        self.application.close(timeout=5)
         self.jwt_patch.stop()
         self.server.shutdown()
         self.server.server_close()
@@ -569,35 +582,25 @@ class ServiceIntegrationTests(unittest.TestCase):
     def app_checks(self) -> list[dict[str, object]]:
         return [check for check in self.state.checks if check.get("app") == {"id": APP_ID}]
 
-    def test_pull_request_event_validates_but_never_writes_required_check(self) -> None:
+    def queued_workflow_body(self, run_id: int, head_repository_id: int) -> bytes:
+        document = json.loads(self.workflow_payload())
+        workflow_run = document["workflow_run"]
+        workflow_run["id"] = run_id
+        workflow_run["head_repository"] = {
+            "id": head_repository_id,
+            "owner": {"login": f"fork-{head_repository_id}"},
+        }
+        return json.dumps(document, separators=(",", ":")).encode()
+
+    def test_pull_request_event_is_unsubscribed_and_ignored_without_github_work(self) -> None:
         stdout = io.StringIO()
         stderr = io.StringIO()
         with contextlib.redirect_stdout(stdout), contextlib.redirect_stderr(stderr):
             status, response = self.handle()
 
-        self.assertEqual((status, response["status"]), (200, "validated"))
+        self.assertEqual((status, response["status"]), (202, "ignored"))
         self.assertEqual(self.app_checks(), [])
-        self.assertFalse(any(request[0] in {"PATCH"} for request in self.state.requests))
-        self.assertFalse(
-            any(
-                request[:2] == ("POST", "/repos/backbay-labs/ambush/check-runs")
-                for request in self.state.requests
-            )
-        )
-        token_request = self.state.requests[0]
-        self.assertEqual(token_request[:2], ("POST", "/app/installations/99/access_tokens"))
-        self.assertEqual(
-            token_request[2],
-            {
-                "repositories": ["ambush"],
-                "permissions": {
-                    "actions": "read",
-                    "checks": "write",
-                    "contents": "read",
-                    "pull_requests": "read",
-                },
-            },
-        )
+        self.assertEqual(self.state.requests, [])
         captured = stdout.getvalue() + stderr.getvalue() + json.dumps(response)
         self.assertNotIn("installation-token", captured)
         self.assertNotIn("test.jwt.signature", captured)
@@ -640,7 +643,20 @@ class ServiceIntegrationTests(unittest.TestCase):
         with self.assertRaisesRegex(service.ServiceError, "App identity"):
             service.WebhookApplication(self.config)
 
-    def test_repo_event_action_and_base_ref_are_bound_before_authentication(self) -> None:
+    def test_unrelated_app_jwt_rate_bucket_cannot_poison_installation_reserve(self) -> None:
+        self.state.rate_limit_remaining = 1
+        application = service.WebhookApplication(self.config)
+        self.assertTrue(application.ready)
+        self.state.requests.clear()
+        self.state.rate_limit_remaining = 4_999
+
+        body = self.workflow_payload()
+        headers = self.headers(body, **{"x-github-event": "workflow_run"})
+        status, response = application.handle_webhook(headers, body)
+
+        self.assertEqual((status, response["conclusion"]), (200, "success"))
+
+    def test_non_workflow_event_families_are_ignored_before_authentication(self) -> None:
         cases = [
             (self.payload(repository={"id": 7, "full_name": "attacker/ambush"}), None),
             (self.payload(action="closed"), None),
@@ -662,20 +678,21 @@ class ServiceIntegrationTests(unittest.TestCase):
                 self.assertEqual((status, response["status"]), (202, "ignored"))
         self.assertEqual(self.state.requests, [])
 
-    def test_stale_head_or_base_event_does_not_create_check(self) -> None:
+    def test_stale_pull_request_event_does_not_create_check_or_api_work(self) -> None:
         self.state.current_head = "c" * 40
 
         status, response = self.handle()
 
-        self.assertEqual((status, response["reason"]), (202, "stale-or-closed"))
+        self.assertEqual((status, response["reason"]), (202, "event"))
         self.assertEqual(self.app_checks(), [])
+        self.assertEqual(self.state.requests, [])
 
     def test_duplicate_pull_request_delivery_remains_read_only(self) -> None:
         first = self.handle()
         second = self.handle()
 
-        self.assertEqual(first[1]["status"], "validated")
-        self.assertEqual(second[1]["status"], "validated")
+        self.assertEqual(first[1]["status"], "ignored")
+        self.assertEqual(second[1]["status"], "ignored")
         self.assertEqual(self.app_checks(), [])
         creates = [request for request in self.state.requests if request[:2] == ("POST", "/repos/backbay-labs/ambush/check-runs")]
         self.assertEqual(creates, [])
@@ -696,7 +713,7 @@ class ServiceIntegrationTests(unittest.TestCase):
 
         status, response = self.handle()
 
-        self.assertEqual((status, response["status"]), (200, "validated"))
+        self.assertEqual((status, response["status"]), (202, "ignored"))
         self.assertEqual(len(self.app_checks()), 0)
         self.assertEqual(self.state.checks[0]["app"], {"id": 15368})
 
@@ -747,7 +764,7 @@ class ServiceIntegrationTests(unittest.TestCase):
 
         pr_status, pr_response = self.handle()
 
-        self.assertEqual((pr_status, pr_response["status"]), (200, "validated"))
+        self.assertEqual((pr_status, pr_response["status"]), (202, "ignored"))
         self.assertEqual(self.app_checks(), [before])
 
     def test_wrong_workflow_run_event_or_head_cannot_create_required_check(self) -> None:
@@ -818,7 +835,7 @@ class ServiceIntegrationTests(unittest.TestCase):
         pr_status, pr_response = self.handle()
 
         self.assertEqual((workflow_status, workflow_response["status"]), (202, "blocked"))
-        self.assertEqual((pr_status, pr_response["status"]), (200, "validated"))
+        self.assertEqual((pr_status, pr_response["status"]), (202, "ignored"))
         self.assertEqual(self.app_checks(), [])
 
     def test_attempt_specific_jobs_reject_mixed_attempt_inventory_without_write(self) -> None:
@@ -1165,7 +1182,7 @@ class ServiceIntegrationTests(unittest.TestCase):
 
         status, response = self.handle(new_payload, self.headers(new_payload))
 
-        self.assertEqual((status, response["status"]), (200, "validated"))
+        self.assertEqual((status, response["status"]), (202, "ignored"))
         self.assertEqual(self.app_checks(), [old_check])
 
     def test_application_caps_signed_webhook_body_before_github_api(self) -> None:
@@ -1221,6 +1238,268 @@ class ServiceIntegrationTests(unittest.TestCase):
         self.assertEqual((status, response["status"]), (202, "blocked"))
         self.assertTrue(all(check.get("status") == "in_progress" for check in self.app_checks()))
         self.assertFalse(any(request[0] == "PATCH" for request in self.state.requests))
+
+    def test_post_hmac_queue_accepts_valid_delivery_while_both_verifiers_are_busy(self) -> None:
+        entered = threading.Event()
+        release = threading.Event()
+        state_lock = threading.Lock()
+        active = 0
+        processed: list[int] = []
+
+        def blocked_verification(root: dict[str, object]):
+            nonlocal active
+            workflow_run = root["workflow_run"]
+            assert isinstance(workflow_run, dict)
+            processed.append(int(workflow_run["id"]))
+            with state_lock:
+                active += 1
+                if active == service.MAX_CONCURRENT_VERIFICATIONS:
+                    entered.set()
+            if not release.is_set():
+                release.wait(timeout=5)
+            return 202, {"status": "blocked", "reason": "fixture"}
+
+        with mock.patch.object(
+            self.application, "_handle_workflow_run", side_effect=blocked_verification
+        ):
+            first_body = self.queued_workflow_body(701, 222)
+            second_body = self.queued_workflow_body(702, 222)
+            rejected_body = self.queued_workflow_body(704, 222)
+            third_body = self.queued_workflow_body(703, 333)
+            first = self.application.enqueue_webhook(
+                self.headers(first_body, **{"x-github-event": "workflow_run"}), first_body
+            )
+            second = self.application.enqueue_webhook(
+                self.headers(second_body, **{"x-github-event": "workflow_run"}), second_body
+            )
+            self.assertTrue(entered.wait(timeout=5))
+            self.assertEqual(
+                self.application.enqueue_webhook(
+                    self.headers(
+                        rejected_body, **{"x-github-event": "workflow_run"}
+                    ),
+                    rejected_body,
+                ),
+                (
+                    503,
+                    {
+                        "error": "head repository verification limit reached; manually redeliver"
+                    },
+                ),
+            )
+            third = self.application.enqueue_webhook(
+                self.headers(third_body, **{"x-github-event": "workflow_run"}), third_body
+            )
+            self.assertEqual(first, (202, {"status": "queued"}))
+            self.assertEqual(second, (202, {"status": "queued"}))
+            self.assertEqual(third, (202, {"status": "queued"}))
+            release.set()
+            self.application.wait_for_idle(timeout=5)
+            self.assertIn(703, processed)
+
+    def test_post_hmac_queue_deduplicates_exact_run_and_attempt(self) -> None:
+        entered = threading.Event()
+        release = threading.Event()
+        calls = 0
+
+        def blocked_verification(root: dict[str, object]):
+            nonlocal calls
+            calls += 1
+            entered.set()
+            release.wait(timeout=5)
+            return 202, {"status": "blocked", "reason": "fixture"}
+
+        body = self.queued_workflow_body(710, 222)
+        headers = self.headers(body, **{"x-github-event": "workflow_run"})
+        with mock.patch.object(
+            self.application, "_handle_workflow_run", side_effect=blocked_verification
+        ):
+            self.assertEqual(self.application.enqueue_webhook(headers, body)[0], 202)
+            self.assertTrue(entered.wait(timeout=5))
+            self.assertEqual(self.application.enqueue_webhook(headers, body)[0], 202)
+            release.set()
+            self.application.wait_for_idle(timeout=5)
+        self.assertEqual(calls, 1)
+
+    def test_queue_shutdown_drains_accepted_work_then_closes_admission(self) -> None:
+        entered = threading.Event()
+        release = threading.Event()
+        closed = threading.Event()
+        result: list[bool] = []
+
+        def blocked_verification(root: dict[str, object]):
+            entered.set()
+            release.wait(timeout=5)
+            return 202, {"status": "blocked", "reason": "fixture"}
+
+        body = self.queued_workflow_body(715, 222)
+        headers = self.headers(body, **{"x-github-event": "workflow_run"})
+        with mock.patch.object(
+            self.application, "_handle_workflow_run", side_effect=blocked_verification
+        ):
+            self.assertEqual(self.application.enqueue_webhook(headers, body)[0], 202)
+            self.assertTrue(entered.wait(timeout=5))
+
+            def close_application() -> None:
+                result.append(self.application.close(timeout=5))
+                closed.set()
+
+            closer = threading.Thread(target=close_application)
+            closer.start()
+            self.assertFalse(closed.wait(timeout=0.1))
+            release.set()
+            closer.join(timeout=5)
+
+        self.assertEqual(result, [True])
+        self.assertEqual(
+            self.application.enqueue_webhook(headers, body),
+            (503, {"error": "verification queue is closed; manually redeliver"}),
+        )
+        self.assertTrue(self.application.close(timeout=1))
+
+    def test_full_post_hmac_queue_fails_closed_for_manual_redelivery(self) -> None:
+        entered = threading.Event()
+        release = threading.Event()
+        state_lock = threading.Lock()
+        active = 0
+
+        def blocked_verification(root: dict[str, object]):
+            nonlocal active
+            with state_lock:
+                active += 1
+                if active == service.MAX_CONCURRENT_VERIFICATIONS:
+                    entered.set()
+            if not release.is_set():
+                release.wait(timeout=5)
+            return 202, {"status": "blocked", "reason": "fixture"}
+
+        with mock.patch.object(
+            self.application, "_handle_workflow_run", side_effect=blocked_verification
+        ):
+            for run_id in (720, 721):
+                body = self.queued_workflow_body(run_id, 220)
+                self.assertEqual(
+                    self.application.enqueue_webhook(
+                        self.headers(body, **{"x-github-event": "workflow_run"}), body
+                    )[0],
+                    202,
+                )
+            self.assertTrue(entered.wait(timeout=5))
+            for offset in range(service.MAX_QUEUED_VERIFICATIONS):
+                body = self.queued_workflow_body(730 + offset, 300 + offset // 2)
+                self.assertEqual(
+                    self.application.enqueue_webhook(
+                        self.headers(body, **{"x-github-event": "workflow_run"}), body
+                    )[0],
+                    202,
+                )
+            overflow = self.queued_workflow_body(799, 999)
+            self.assertEqual(
+                self.application.enqueue_webhook(
+                    self.headers(overflow, **{"x-github-event": "workflow_run"}), overflow
+                ),
+                (503, {"error": "verification queue is full; manually redeliver"}),
+            )
+            release.set()
+            self.application.wait_for_idle(timeout=5)
+
+    def test_github_rate_headers_are_mandatory_and_fail_before_check_write(self) -> None:
+        cases = (
+            (None, int(time.time()) + 3600, "missing"),
+            ("not-an-integer", int(time.time()) + 3600, "malformed"),
+            (service.MIN_GITHUB_RATE_LIMIT_RESERVE - 1, int(time.time()) + 3600, "below"),
+            (4_999, None, "missing-reset"),
+            (4_999, "not-an-integer", "malformed-reset"),
+        )
+        for remaining, reset, label in cases:
+            with self.subTest(label=label):
+                application = service.WebhookApplication(self.config)
+                self.state.requests.clear()
+                self.state.checks.clear()
+                self.state.rate_limit_remaining = remaining
+                self.state.rate_limit_reset = reset
+
+                body = self.workflow_payload()
+                headers = self.headers(body, **{"x-github-event": "workflow_run"})
+                status, response = application.handle_webhook(headers, body)
+
+                self.assertEqual((status, response["status"]), (202, "blocked"))
+                self.assertEqual(self.app_checks(), [])
+                self.assertFalse(
+                    any(
+                        request[0] == "PATCH"
+                        or request[:2] == ("POST", "/repos/backbay-labs/ambush/check-runs")
+                        for request in self.state.requests
+                    )
+                )
+                self.state.rate_limit_remaining = 4_999
+                self.state.rate_limit_reset = int(time.time()) + 3_600
+
+    def test_github_rate_resource_and_limit_headers_are_bound(self) -> None:
+        cases = (
+            (None, 5_000, "missing-resource"),
+            ("search", 5_000, "wrong-resource"),
+            ("core", None, "missing-limit"),
+            ("core", "bad", "malformed-limit"),
+            ("core", 4_999, "below-installation-minimum"),
+        )
+        for resource, limit, label in cases:
+            with self.subTest(label=label):
+                application = service.WebhookApplication(self.config)
+                self.state.requests.clear()
+                self.state.checks.clear()
+                self.state.rate_limit_resource = resource
+                self.state.rate_limit_limit = limit
+                body = self.workflow_payload()
+                headers = self.headers(body, **{"x-github-event": "workflow_run"})
+
+                status, response = application.handle_webhook(headers, body)
+
+                self.assertEqual((status, response["status"]), (202, "blocked"))
+                self.assertEqual(self.app_checks(), [])
+                self.state.rate_limit_resource = "core"
+                self.state.rate_limit_limit = 5_000
+
+    def test_signed_events_cannot_switch_installation_identity(self) -> None:
+        self.assertEqual(self.handle_workflow()[0], 200)
+        self.state.requests.clear()
+        body = self.workflow_payload(installation={"id": 100})
+
+        status, response = self.handle_workflow(body)
+
+        self.assertEqual((status, response["status"]), (202, "blocked"))
+        self.assertEqual(self.state.requests, [])
+
+    def test_valid_github_rate_headers_allow_exact_success(self) -> None:
+        self.state.rate_limit_remaining = 4_999
+        self.state.rate_limit_reset = int(time.time()) + 3_600
+
+        status, response = self.handle_workflow()
+
+        self.assertEqual((status, response["conclusion"]), (200, "success"))
+        self.assertEqual(len(self.app_checks()), 1)
+        self.assertEqual(len(self.state.requests), 25)
+        self.assertGreaterEqual(service.MAX_GITHUB_API_CALLS, len(self.state.requests) * 3)
+        self.assertLess(service.MAX_GITHUB_API_CALLS, len(self.state.requests) * 4)
+
+    def test_rate_limit_circuit_blocks_later_events_even_if_fixture_recovers(self) -> None:
+        self.state.rate_limit_remaining = service.MIN_GITHUB_RATE_LIMIT_RESERVE - 1
+        first = self.handle_workflow()
+        requests_after_first = len(self.state.requests)
+        self.state.rate_limit_remaining = 4_999
+        self.state.rate_limit_reset = int(time.time()) + 3_600
+
+        second = self.handle_workflow()
+
+        self.assertEqual((first[0], first[1]["status"]), (202, "blocked"))
+        self.assertEqual((second[0], second[1]["status"]), (202, "blocked"))
+        self.assertEqual(len(self.state.requests), requests_after_first)
+        self.assertEqual(self.app_checks(), [])
+
+    def test_installation_token_scope_is_released_after_every_event(self) -> None:
+        for _ in range(3):
+            self.handle_workflow()
+            self.assertEqual(self.application.api._installation_tokens, {})
 
 
 class BoundedServerTests(unittest.TestCase):
@@ -1296,19 +1575,118 @@ class BoundedServerTests(unittest.TestCase):
             time.sleep(0.02)
         self.assertEqual(self.server.worker_errors, 0)
 
+    def test_replenished_slow_headers_cannot_starve_repeated_signed_webhooks(self) -> None:
+        class QueuedApplication:
+            ready = True
+
+            def enqueue_webhook(self, headers: dict[str, str], body: bytes):
+                expected = "sha256=" + hmac.new(
+                    WEBHOOK_SECRET, body, hashlib.sha256
+                ).hexdigest()
+                if headers.get("x-hub-signature-256") != expected:
+                    return 401, {"error": "invalid signature"}
+                if headers.get("x-github-event") != "workflow_run":
+                    return 202, {"status": "ignored"}
+                return 202, {"status": "queued"}
+
+        server = service.BoundedThreadingHTTPServer(
+            ("127.0.0.1", 0), service._Handler
+        )
+        server.application = QueuedApplication()  # type: ignore[attr-defined]
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        address = (str(server.server_address[0]), int(server.server_address[1]))
+        sockets: list[socket.socket] = []
+        sockets_lock = threading.Lock()
+        stop = threading.Event()
+
+        def replenish() -> None:
+            while not stop.is_set():
+                try:
+                    connection = socket.create_connection(address, timeout=0.5)
+                    connection.sendall(
+                        b"POST /webhook HTTP/1.1\r\nHost: slow-fixture"
+                    )
+                    with sockets_lock:
+                        sockets.append(connection)
+                        while len(sockets) > service.MAX_CONCURRENT_CONNECTIONS * 4:
+                            sockets.pop(0).close()
+                except OSError:
+                    pass
+                time.sleep(0.005)
+
+        attacker = threading.Thread(target=replenish, daemon=True)
+        attacker.start()
+        try:
+            deadline = time.monotonic() + 2
+            while (
+                server.active_workers < service.MAX_CONCURRENT_CONNECTIONS
+                and time.monotonic() < deadline
+            ):
+                time.sleep(0.01)
+            self.assertEqual(server.active_workers, service.MAX_CONCURRENT_CONNECTIONS)
+            body = b"{}"
+            signature = "sha256=" + hmac.new(
+                WEBHOOK_SECRET, body, hashlib.sha256
+            ).hexdigest()
+            for sequence in range(3):
+                request = urllib.request.Request(
+                    f"http://{address[0]}:{address[1]}/webhook",
+                    data=body,
+                    method="POST",
+                    headers={
+                        "X-Hub-Signature-256": signature,
+                        "X-GitHub-Event": "workflow_run",
+                        "X-GitHub-Delivery": f"valid-{sequence}",
+                    },
+                )
+                started = time.monotonic()
+                with urllib.request.urlopen(request, timeout=2) as response:
+                    self.assertEqual(response.status, 202)
+                    self.assertEqual(json.load(response), {"status": "queued"})
+                self.assertLess(time.monotonic() - started, 1.0)
+            self.assertLessEqual(
+                server.peak_active_workers, service.MAX_CONCURRENT_CONNECTIONS
+            )
+        finally:
+            stop.set()
+            attacker.join(timeout=2)
+            with sockets_lock:
+                for connection in sockets:
+                    connection.close()
+            server.shutdown()
+            server.server_close()
+            thread.join(timeout=5)
+        deadline = time.monotonic() + 2
+        while server.active_workers and time.monotonic() < deadline:
+            time.sleep(0.01)
+        self.assertEqual(server.active_workers, 0)
+
 
 class WorkBudgetTests(unittest.TestCase):
-    def test_production_envelope_has_live_tree_headroom_and_two_workers(self) -> None:
+    def test_production_envelope_has_three_snapshot_headroom_and_split_concurrency(self) -> None:
         live_tree_entries = 3_938
         live_tree_response_bytes = 1_088_054
 
-        self.assertEqual(service.MAX_CONCURRENT_REQUESTS, 2)
+        self.assertEqual(service.MAX_CONCURRENT_CONNECTIONS, 16)
+        self.assertEqual(service.MAX_CONCURRENT_VERIFICATIONS, 2)
+        self.assertEqual(service.MAX_QUEUED_VERIFICATIONS, 16)
+        self.assertEqual(service.MAX_PENDING_PER_HEAD_REPOSITORY, 2)
+        self.assertEqual(service.MAX_GITHUB_API_CALLS, 96)
+        self.assertEqual(service.MIN_GITHUB_RATE_LIMIT_RESERVE, 1_000)
+        self.assertEqual(service.HEADER_TIMEOUT_SECONDS, 1.0)
+        self.assertEqual(service.BODY_TIMEOUT_SECONDS, 2.0)
+        self.assertEqual(service.WRITE_TIMEOUT_SECONDS, 2.0)
         self.assertEqual(service.MAX_API_BYTES, 8 * 1024 * 1024)
         self.assertEqual(service.MAX_GITHUB_RESPONSE_BYTES, 24 * 1024 * 1024)
         self.assertEqual(service.MAX_GITHUB_DECODED_BLOB_BYTES, 8 * 1024 * 1024)
         self.assertEqual(service.MAX_GITHUB_TREE_ENTRIES, 25_000)
-        self.assertGreater(service.MAX_GITHUB_TREE_ENTRIES, live_tree_entries * 6)
+        self.assertGreater(service.MAX_GITHUB_TREE_ENTRIES, live_tree_entries * 3 * 2)
         self.assertGreater(service.MAX_API_BYTES, live_tree_response_bytes * 7)
+        self.assertGreater(
+            service.MAX_GITHUB_RESPONSE_BYTES,
+            live_tree_response_bytes * 3 * 7,
+        )
 
     def test_each_work_counter_accepts_exact_boundary_and_rejects_one_more(self) -> None:
         def budget() -> service.GitHubWorkBudget:
@@ -1350,6 +1728,45 @@ class WorkBudgetTests(unittest.TestCase):
 
 
 class HealthHandlerTests(unittest.TestCase):
+    @staticmethod
+    def api_config() -> service.Config:
+        return service.Config(
+            app_id=APP_ID,
+            webhook_secret=WEBHOOK_SECRET,
+            private_key_pem=TEST_RSA_PRIVATE_KEY,
+            api_url="https://api.github.invalid",
+            policy_path=Path("policy.toml"),
+            transitions_path=Path("transitions.toml"),
+            port=8080,
+        )
+
+    def test_installation_rate_state_rotates_windows_and_ignores_stale_response(self) -> None:
+        api = service.GitHubApi(self.api_config())
+
+        def headers(remaining: int, reset: int) -> dict[str, str]:
+            return {
+                "X-RateLimit-Resource": "core",
+                "X-RateLimit-Limit": "5000",
+                "X-RateLimit-Remaining": str(remaining),
+                "X-RateLimit-Reset": str(reset),
+            }
+
+        with mock.patch.object(service.time, "time", return_value=1_000):
+            api._observe_rate_headers(headers(4_000, 1_100), 99)
+            api.assert_installation_rate_capacity(99)
+            self.assertEqual(api._installation_rates[99]["remaining"], 3_999)
+
+        with mock.patch.object(service.time, "time", return_value=1_101):
+            api.assert_installation_rate_capacity(99)
+            self.assertIsNone(api._installation_rates[99]["remaining"])
+            api._observe_rate_headers(headers(4_999, 1_200), 99)
+            api._observe_rate_headers(headers(999, 1_100), 99)
+
+        self.assertEqual(
+            api._installation_rates[99],
+            {"remaining": 4_999, "reset": 1_200, "blocked_until": 0},
+        )
+
     def test_stdlib_rs256_jwt_has_valid_pkcs1_signature_and_bound_claims(self) -> None:
         token = service.create_app_jwt(APP_ID, TEST_RSA_PRIVATE_KEY, now=1_800_000_000)
         encoded_header, encoded_claims, encoded_signature = token.split(".")
@@ -1422,6 +1839,12 @@ class HealthHandlerTests(unittest.TestCase):
 
         class OversizedResponse:
             status = 200
+            headers = {
+                "X-RateLimit-Resource": "core",
+                "X-RateLimit-Limit": "5000",
+                "X-RateLimit-Remaining": "4999",
+                "X-RateLimit-Reset": str(int(time.time()) + 3600),
+            }
 
             def __enter__(self):
                 return self

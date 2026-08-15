@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import hashlib
 from pathlib import Path
+import re
 import stat
 
 
@@ -18,6 +19,8 @@ GENERATION_FILES = (
     "generation.py",
     "canonical/ci.yml",
     "github-app-manifest.json",
+    "rulesets/render_app_ruleset.py",
+    "rulesets/render_branch_protection.py",
     "Dockerfile",
     "railway.toml",
     ".dockerignore",
@@ -62,6 +65,9 @@ def generation_digest(
         "generation.py": root / "generation.py",
         "canonical/ci.yml": actual_policy_path.parent / "canonical/ci.yml",
         "github-app-manifest.json": root / "github-app-manifest.json",
+        "rulesets/render_app_ruleset.py": root / "rulesets/render_app_ruleset.py",
+        "rulesets/render_branch_protection.py": root
+        / "rulesets/render_branch_protection.py",
         "Dockerfile": root.parent / "Dockerfile",
         "railway.toml": root.parent / "railway.toml",
         ".dockerignore": root.parent / ".dockerignore",
@@ -88,4 +94,10 @@ def generation_check_name(
         policy_path=policy_path,
         transitions_path=transitions_path,
     )
+    return generation_check_name_for_digest(digest)
+
+
+def generation_check_name_for_digest(digest: str) -> str:
+    if re.fullmatch(r"[0-9a-f]{64}", digest) is None:
+        raise GenerationError("generation digest must be exactly 64 lowercase hex characters")
     return f"{CHECK_NAME_PREFIX} / g-{digest}"

@@ -10,23 +10,37 @@ import sys
 
 PACKAGE_ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(PACKAGE_ROOT))
-from generation import generation_check_name  # noqa: E402
+from generation import (  # noqa: E402
+    GenerationError,
+    generation_check_name,
+    generation_check_name_for_digest,
+)
 
 
-def payload(app_id: int, *, package_root: Path = PACKAGE_ROOT) -> dict[str, object]:
+def payload(
+    app_id: int,
+    *,
+    package_root: Path = PACKAGE_ROOT,
+    prior_generation: str | None = None,
+) -> dict[str, object]:
     if app_id <= 0:
         raise ValueError("GitHub App ID must be positive")
     check_name = generation_check_name(package_root=package_root)
+    checks: list[dict[str, object]] = []
+    if prior_generation is not None:
+        try:
+            prior_check_name = generation_check_name_for_digest(prior_generation)
+        except GenerationError as error:
+            raise ValueError(f"prior generation is invalid: {error}") from error
+        if prior_check_name == check_name:
+            raise ValueError("prior generation must differ from the current generation")
+        checks.append({"context": prior_check_name, "app_id": app_id})
+    checks.append({"context": check_name, "app_id": app_id})
     return {
         "required_status_checks": {
             "strict": True,
             "contexts": [],
-            "checks": [
-                {
-                    "context": check_name,
-                    "app_id": app_id,
-                }
-            ],
+            "checks": checks,
         },
         "enforce_admins": True,
         "required_pull_request_reviews": {
@@ -51,9 +65,16 @@ def payload(app_id: int, *, package_root: Path = PACKAGE_ROOT) -> dict[str, obje
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--app-id", required=True, type=int)
+    parser.add_argument(
+        "--prior-generation",
+        help="64-hex digest of G1; emits a no-gap G1+G2 bridge payload",
+    )
     arguments = parser.parse_args()
     try:
-        document = payload(arguments.app_id)
+        document = payload(
+            arguments.app_id,
+            prior_generation=arguments.prior_generation,
+        )
     except ValueError as error:
         parser.error(str(error))
     json.dump(document, sys.stdout, indent=2)

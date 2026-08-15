@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import fnmatch
 import importlib.util
+import json
 from pathlib import Path
 import shutil
 import sys
@@ -45,12 +46,72 @@ class AppRulesetTests(unittest.TestCase):
         self.assertEqual(required_checks[0]["integration_id"], 4242)
         context = required_checks[0]["context"]
         self.assertRegex(context, r"^ambush-external-assurance / g-[0-9a-f]{64}$")
+        self.assertEqual(context, generation.generation_check_name())
+
+    def test_rollout_runbook_requires_bridge_context_before_matching_image(self) -> None:
+        runbook = (PACKAGE_ROOT / "RULESETS.md").read_text(encoding="utf-8")
+        ordered_contract = (
+            "1. Render the G1+G2 bridge payload",
+            "2. PUT the bridge payload to the exact existing ruleset ID",
+            "3. Deploy the G2 image with the identical generation digest",
+            "4. Verify G2 `/readyz` and an exact-head G2 success",
+            "5. PUT the G2-only payload to the same exact ruleset ID",
+        )
+        positions = [runbook.index(step) for step in ordered_contract]
+        self.assertEqual(positions, sorted(positions))
+        self.assertIn("Never deploy G2 before the bridge rule is active", runbook)
+        self.assertIn("PUT /repos/backbay-labs/ambush/rulesets/EXACT_RULESET_ID", runbook)
+
+    def test_bridge_renderer_is_a_no_gap_state_machine(self) -> None:
+        prior_generation = "1" * 64
+        g1 = generation.generation_check_name_for_digest(prior_generation)
+        g2 = generation.generation_check_name()
+        initial = ruleset.payload(4242)
+        bridge = ruleset.payload(4242, prior_generation=prior_generation)
+        final = ruleset.payload(4242)
+
+        def required(document: dict[str, object]) -> set[str]:
+            rules = document["rules"]
+            assert isinstance(rules, list)
+            status_rule = rules[1]
+            assert isinstance(status_rule, dict)
+            parameters = status_rule["parameters"]
+            assert isinstance(parameters, dict)
+            checks = parameters["required_status_checks"]
+            assert isinstance(checks, list)
+            return {str(check["context"]) for check in checks if isinstance(check, dict)}
+
+        self.assertEqual(required(initial), {g2})
+        self.assertEqual(required(bridge), {g1, g2})
+        self.assertEqual(required(final), {g2})
+        old_successes = {g1}
+        both_successes = {g1, g2}
+        self.assertFalse(required(bridge) <= old_successes)
+        self.assertTrue(required(bridge) <= both_successes)
+        self.assertFalse(required(final) <= old_successes)
+        self.assertTrue(required(final) <= {g2})
+
+    def test_bridge_payload_pins_both_generations_to_the_same_app(self) -> None:
+        document = ruleset.payload(4242, prior_generation="2" * 64)
+        checks = document["rules"][1]["parameters"]["required_status_checks"]
+        self.assertEqual(
+            checks,
+            [
+                {
+                    "context": generation.generation_check_name_for_digest("2" * 64),
+                    "integration_id": 4242,
+                },
+                {"context": generation.generation_check_name(), "integration_id": 4242},
+            ],
+        )
+        with self.assertRaisesRegex(ValueError, "prior generation"):
+            ruleset.payload(4242, prior_generation="not-a-digest")
+        with self.assertRaisesRegex(ValueError, "differ"):
+            ruleset.payload(4242, prior_generation=generation.generation_digest())
 
     def test_manifest_is_minimal_and_has_no_user_oauth(self) -> None:
-        import json
-
         manifest = json.loads((PACKAGE_ROOT / "github-app-manifest.json").read_bytes())
-        self.assertEqual(manifest["default_events"], ["pull_request", "workflow_run"])
+        self.assertEqual(manifest["default_events"], ["workflow_run"])
         self.assertFalse(manifest["public"])
         self.assertFalse(manifest["request_oauth_on_install"])
         self.assertEqual(
@@ -82,6 +143,21 @@ class AppRulesetTests(unittest.TestCase):
             document["required_pull_request_reviews"]["required_approving_review_count"], 1
         )
 
+    def test_legacy_branch_protection_can_render_the_same_no_gap_bridge(self) -> None:
+        prior = "3" * 64
+        document = branch_protection.payload(4242, prior_generation=prior)
+
+        self.assertEqual(
+            document["required_status_checks"]["checks"],
+            [
+                {
+                    "context": generation.generation_check_name_for_digest(prior),
+                    "app_id": 4242,
+                },
+                {"context": generation.generation_check_name(), "app_id": 4242},
+            ],
+        )
+
     def test_required_context_rotates_for_each_external_assurance_generation_input(self) -> None:
         package_files = (
             "policy.toml",
@@ -91,6 +167,8 @@ class AppRulesetTests(unittest.TestCase):
             "generation.py",
             "canonical/ci.yml",
             "github-app-manifest.json",
+            "rulesets/render_app_ruleset.py",
+            "rulesets/render_branch_protection.py",
         )
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary) / "repository/ambush-assurance"
@@ -152,6 +230,9 @@ class AppRulesetTests(unittest.TestCase):
             "generation.py": PACKAGE_ROOT / "generation.py",
             "canonical/ci.yml": PACKAGE_ROOT / "canonical/ci.yml",
             "github-app-manifest.json": PACKAGE_ROOT / "github-app-manifest.json",
+            "rulesets/render_app_ruleset.py": PACKAGE_ROOT / "rulesets/render_app_ruleset.py",
+            "rulesets/render_branch_protection.py": PACKAGE_ROOT
+            / "rulesets/render_branch_protection.py",
             "Dockerfile": repository_root / "Dockerfile",
             "railway.toml": repository_root / "railway.toml",
             ".dockerignore": repository_root / ".dockerignore",

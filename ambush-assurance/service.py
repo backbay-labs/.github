@@ -17,6 +17,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 import os
 from pathlib import Path
+import queue
 import re
 import socket
 import sys
@@ -46,11 +47,14 @@ REPOSITORY = "backbay-labs/ambush"
 REPOSITORY_ID = 1205258890
 BASE_REF = "main"
 CHECK_NAME = CHECK_NAME_PREFIX
-ALLOWED_ACTIONS = frozenset({"opened", "reopened", "synchronize"})
 MAX_WEBHOOK_BYTES = 2 * 1024 * 1024
 MAX_API_BYTES = 8 * 1024 * 1024
 MAX_API_PAGES = 1000
-MAX_GITHUB_API_CALLS = 512
+MAX_GITHUB_API_CALLS = 96
+MIN_GITHUB_RATE_LIMIT_RESERVE = 1_000
+MIN_GITHUB_INSTALLATION_RATE_LIMIT = 5_000
+RATE_LIMIT_UNKNOWN_BLOCK_SECONDS = 3_600
+MAX_RATE_LIMIT_RESET_FUTURE_SECONDS = 7_200
 MAX_GITHUB_RESPONSE_BYTES = 24 * 1024 * 1024
 MAX_GITHUB_TREE_ENTRIES = 25_000
 MAX_GITHUB_BLOBS = 512
@@ -59,11 +63,15 @@ MAX_GITHUB_WORK_SECONDS = 50.0
 MAX_CHECK_WRITES = 32
 MAX_CHECK_WRITE_RESPONSE_BYTES = 256 * 1024
 MIN_TRANSITION_WRITE_TTL_SECONDS = 20.0
-MAX_CONCURRENT_REQUESTS = 2
-CONNECTION_QUEUE_SIZE = 32
-HEADER_TIMEOUT_SECONDS = 3.0
-BODY_TIMEOUT_SECONDS = 5.0
-WRITE_TIMEOUT_SECONDS = 5.0
+MAX_CONCURRENT_CONNECTIONS = 16
+MAX_CONCURRENT_VERIFICATIONS = 2
+MAX_QUEUED_VERIFICATIONS = 16
+MAX_PENDING_PER_HEAD_REPOSITORY = 2
+CONNECTION_QUEUE_SIZE = 64
+EVICTION_HANDOFF_TIMEOUT_SECONDS = 0.25
+HEADER_TIMEOUT_SECONDS = 1.0
+BODY_TIMEOUT_SECONDS = 2.0
+WRITE_TIMEOUT_SECONDS = 2.0
 HEX_OBJECT_ID = re.compile(r"^[0-9a-f]{40}$")
 
 
@@ -365,6 +373,137 @@ class GitHubApi:
             urllib.request.ProxyHandler({}),
             _RejectRedirects(),
         )
+        self._rate_lock = threading.Lock()
+        self._installation_tokens: dict[bytes, tuple[int, int]] = {}
+        self._installation_rates: dict[int, dict[str, int | None]] = {}
+
+    @staticmethod
+    def _token_fingerprint(token: str) -> bytes:
+        return hashlib.sha256(token.encode("utf-8")).digest()
+
+    def _installation_scope(self, token: str) -> int | None:
+        with self._rate_lock:
+            registered = self._installation_tokens.get(self._token_fingerprint(token))
+            return registered[0] if registered is not None else None
+
+    def assert_installation_rate_capacity(self, installation_id: int) -> None:
+        now = int(time.time())
+        with self._rate_lock:
+            state = self._installation_rates.get(installation_id)
+            if state is None:
+                return
+            blocked_until = int(state["blocked_until"] or 0)
+            reset = int(state["reset"] or 0)
+            if reset and now >= reset:
+                state["remaining"] = None
+                state["reset"] = 0
+                if blocked_until <= now:
+                    state["blocked_until"] = 0
+                    blocked_until = 0
+            if blocked_until and now < blocked_until:
+                raise ServiceError("GitHub API rate-limit reserve circuit is open")
+            if blocked_until and now >= blocked_until:
+                state.update(remaining=None, reset=0, blocked_until=0)
+            remaining = state["remaining"]
+            if remaining is not None:
+                if int(remaining) <= MIN_GITHUB_RATE_LIMIT_RESERVE:
+                    state["blocked_until"] = max(
+                        int(state["reset"] or 0), now + RATE_LIMIT_UNKNOWN_BLOCK_SECONDS
+                    )
+                    raise ServiceError("GitHub API rate-limit reserve is exhausted")
+                # Reserve this request locally before it is sent. Authoritative response
+                # headers can only lower the process view, never raise it within a window.
+                state["remaining"] = int(remaining) - 1
+
+    def _before_request(self, token: str) -> int | None:
+        installation_id = self._installation_scope(token)
+        if installation_id is not None:
+            self.assert_installation_rate_capacity(installation_id)
+        return installation_id
+
+    def _block_rate_requests(self, installation_id: int, until: int) -> None:
+        with self._rate_lock:
+            state = self._installation_rates.setdefault(
+                installation_id,
+                {"remaining": None, "reset": 0, "blocked_until": 0},
+            )
+            state["blocked_until"] = max(int(state["blocked_until"] or 0), until)
+
+    def _observe_rate_headers(
+        self, headers: Mapping[str, str], installation_id: int | None
+    ) -> None:
+        now = int(time.time())
+        resource_raw = headers.get("X-RateLimit-Resource")
+        limit_raw = headers.get("X-RateLimit-Limit")
+        remaining_raw = headers.get("X-RateLimit-Remaining")
+        reset_raw = headers.get("X-RateLimit-Reset")
+        if (
+            resource_raw != "core"
+            or limit_raw is None
+            or remaining_raw is None
+            or reset_raw is None
+            or re.fullmatch(r"[0-9]+", str(limit_raw)) is None
+            or re.fullmatch(r"[0-9]+", str(remaining_raw)) is None
+            or re.fullmatch(r"[0-9]+", str(reset_raw)) is None
+        ):
+            if installation_id is not None:
+                self._block_rate_requests(
+                    installation_id, now + RATE_LIMIT_UNKNOWN_BLOCK_SECONDS
+                )
+            raise ServiceError("GitHub API response omitted valid rate-limit headers")
+        limit = int(str(limit_raw))
+        remaining = int(str(remaining_raw))
+        reset = int(str(reset_raw))
+        if (
+            limit <= 0
+            or remaining > limit
+            or reset < now - 60
+            or reset > now + MAX_RATE_LIMIT_RESET_FUTURE_SECONDS
+            or (
+                installation_id is not None
+                and limit < MIN_GITHUB_INSTALLATION_RATE_LIMIT
+            )
+        ):
+            if installation_id is not None:
+                self._block_rate_requests(
+                    installation_id, now + RATE_LIMIT_UNKNOWN_BLOCK_SECONDS
+                )
+            raise ServiceError("GitHub API response had an invalid rate-limit reset")
+        if installation_id is None:
+            return
+        with self._rate_lock:
+            state = self._installation_rates.setdefault(
+                installation_id,
+                {"remaining": None, "reset": 0, "blocked_until": 0},
+            )
+            current_reset = int(state["reset"] or 0)
+            if current_reset and reset < current_reset:
+                # A concurrent response from the prior window cannot lower or
+                # reopen the already-observed current window.
+                return
+            if current_reset and reset > current_reset:
+                if now < current_reset:
+                    state["blocked_until"] = max(
+                        int(state["blocked_until"] or 0),
+                        now + RATE_LIMIT_UNKNOWN_BLOCK_SECONDS,
+                    )
+                    raise ServiceError(
+                        "GitHub API rate-limit window advanced before its reset"
+                    )
+                state.update(remaining=None, reset=0, blocked_until=0)
+            if remaining < MIN_GITHUB_RATE_LIMIT_RESERVE:
+                state["blocked_until"] = max(reset, now + 1)
+                state["reset"] = reset
+                raise ServiceError(
+                    "GitHub API response crossed the protected rate-limit reserve"
+                )
+            current = state["remaining"]
+            state["remaining"] = (
+                remaining
+                if current is None
+                else min(int(current), remaining)
+            )
+            state["reset"] = max(int(state["reset"] or 0), reset)
 
     def request_value(
         self,
@@ -389,6 +528,7 @@ class GitHubApi:
             budget.check_deadline()
             if not prebudgeted:
                 budget.consume_api_call()
+        installation_scope = self._before_request(token)
         request_url = self._api_url + path
         if _url_origin(request_url) != self._origin:
             raise ServiceError("GitHub API request escaped the configured origin")
@@ -407,6 +547,7 @@ class GitHubApi:
         try:
             timeout = budget.timeout() if budget is not None else 20
             with self._opener.open(request, timeout=timeout) as response:
+                self._observe_rate_headers(response.headers, installation_scope)
                 raw = response.read(actual_response_limit + 1)
                 status = response.status
                 final_url = response.geturl()
@@ -416,6 +557,7 @@ class GitHubApi:
                 budget.consume_response_bytes(len(raw_error))
             if 300 <= error.code < 400:
                 raise ServiceError("GitHub API redirect was rejected") from error
+            self._observe_rate_headers(error.headers, installation_scope)
             raise ApiError(error.code) from error
         except (OSError, TimeoutError) as error:
             raise ServiceError(f"GitHub API transport failed: {error}") from error
@@ -470,6 +612,7 @@ class GitHubApi:
     def installation_token(self, installation_id: int, budget: GitHubWorkBudget) -> str:
         if installation_id <= 0:
             raise ServiceError("installation ID must be positive")
+        self.assert_installation_rate_capacity(installation_id)
         jwt = create_app_jwt(self.config.app_id, self.config.private_key_pem)
         response = self.request_json(
             "POST",
@@ -489,7 +632,31 @@ class GitHubApi:
         token = response.get("token")
         if not isinstance(token, str) or not token:
             raise ServiceError("GitHub installation token response omitted token")
+        with self._rate_lock:
+            fingerprint = self._token_fingerprint(token)
+            registered = self._installation_tokens.get(fingerprint)
+            if registered is not None and registered[0] != installation_id:
+                raise ServiceError("installation token fingerprint crossed installation identity")
+            self._installation_tokens[fingerprint] = (
+                installation_id,
+                1 if registered is None else registered[1] + 1,
+            )
         return token
+
+    def release_installation_token(self, token: str) -> None:
+        fingerprint = self._token_fingerprint(token)
+        with self._rate_lock:
+            registered = self._installation_tokens.get(fingerprint)
+            if registered is None:
+                return
+            installation_id, references = registered
+            if references <= 1:
+                del self._installation_tokens[fingerprint]
+            else:
+                self._installation_tokens[fingerprint] = (
+                    installation_id,
+                    references - 1,
+                )
 
 
 class GitHubSnapshot:
@@ -679,6 +846,14 @@ class PullRequestIdentity:
     head_owner: str
 
 
+@dataclasses.dataclass(frozen=True)
+class QueuedVerification:
+    root: dict[str, object]
+    delivery_marker: str
+    key: tuple[int, int]
+    head_repository_id: int
+
+
 class WebhookApplication:
     def __init__(self, config: Config, api: GitHubApi | None = None) -> None:
         self.config = config
@@ -708,7 +883,118 @@ class WebhookApplication:
         )
         if app_identity.get("id") != config.app_id:
             raise ServiceError("GitHub App identity did not match GITHUB_APP_ID")
+        self._work_queue: queue.Queue[QueuedVerification | object] = queue.Queue(
+            maxsize=MAX_QUEUED_VERIFICATIONS
+        )
+        self._queue_sentinel = object()
+        self._queue_lock = threading.Lock()
+        self._queue_idle = threading.Condition(self._queue_lock)
+        self._queue_pending = 0
+        self._pending_keys: set[tuple[int, int]] = set()
+        self._pending_by_head_repository: dict[int, int] = {}
+        self._queue_started = False
+        self._queue_accepting = True
+        self._queue_closed = False
+        self._verification_threads: list[threading.Thread] = []
+        self._installation_lock = threading.Lock()
+        self._installation_id: int | None = None
         self.ready = True
+
+    def _bind_installation(self, installation_id: int) -> None:
+        with self._installation_lock:
+            if self._installation_id is None:
+                self._installation_id = installation_id
+            elif self._installation_id != installation_id:
+                raise VerificationError(
+                    "signed webhook installation ID differs from the pinned Ambush installation"
+                )
+
+    def _start_verification_workers_locked(self) -> None:
+        if self._queue_started:
+            return
+        self._queue_started = True
+        for index in range(MAX_CONCURRENT_VERIFICATIONS):
+            worker = threading.Thread(
+                target=self._verification_worker,
+                name=f"ambush-assurance-verifier-{index + 1}",
+                daemon=True,
+            )
+            self._verification_threads.append(worker)
+            worker.start()
+
+    def _verification_worker(self) -> None:
+        while True:
+            item = self._work_queue.get()
+            try:
+                if item is self._queue_sentinel:
+                    return
+                assert isinstance(item, QueuedVerification)
+                try:
+                    result = self._handle_workflow_run(item.root)
+                    outcome = str(result[1].get("status", "error"))
+                except Exception as error:
+                    outcome = "worker-error"
+                    print(
+                        f"workflow worker failed closed type={type(error).__name__}",
+                        file=sys.stderr,
+                    )
+                print(
+                    "webhook event=workflow_run "
+                    f"delivery={item.delivery_marker} result={outcome}",
+                    file=sys.stderr,
+                )
+            finally:
+                if item is not self._queue_sentinel:
+                    with self._queue_idle:
+                        self._pending_keys.discard(item.key)
+                        head_pending = self._pending_by_head_repository.get(
+                            item.head_repository_id, 0
+                        )
+                        if head_pending <= 1:
+                            self._pending_by_head_repository.pop(
+                                item.head_repository_id, None
+                            )
+                        else:
+                            self._pending_by_head_repository[item.head_repository_id] = (
+                                head_pending - 1
+                            )
+                        self._queue_pending -= 1
+                        self._queue_idle.notify_all()
+                self._work_queue.task_done()
+
+    def wait_for_idle(self, timeout: float) -> bool:
+        deadline = time.monotonic() + timeout
+        with self._queue_idle:
+            while self._queue_pending:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    return False
+                self._queue_idle.wait(remaining)
+            return True
+
+    def close(self, timeout: float = MAX_GITHUB_WORK_SECONDS + 5.0) -> bool:
+        with self._queue_lock:
+            if self._queue_closed:
+                return self._queue_pending == 0 and not any(
+                    worker.is_alive() for worker in self._verification_threads
+                )
+            self._queue_accepting = False
+            started = self._queue_started
+        drained = self.wait_for_idle(timeout)
+        if not started:
+            return drained
+        if not drained:
+            return False
+        for _ in self._verification_threads:
+            self._work_queue.put(self._queue_sentinel)
+        deadline = time.monotonic() + timeout
+        for worker in self._verification_threads:
+            worker.join(max(0.0, deadline - time.monotonic()))
+        stopped = not any(worker.is_alive() for worker in self._verification_threads)
+        if stopped:
+            with self._queue_lock:
+                self._queue_closed = True
+        return drained and stopped
 
     def _check_runs_path(self, head_sha: str, page: int) -> str:
         query = urllib.parse.urlencode(
@@ -1075,36 +1361,6 @@ class WebhookApplication:
             raise VerificationError("live pull requests expose ambiguous base/head/merge contexts")
         return matches
 
-    def _handle_pull_request(self, root: dict[str, object]) -> tuple[int, dict[str, object]]:
-        action = _string(root.get("action"), "action")
-        if action not in ALLOWED_ACTIONS:
-            return 202, {"status": "ignored", "reason": "action"}
-        repository = _object(root.get("repository"), "repository")
-        if repository.get("id") != REPOSITORY_ID or repository.get("full_name") != REPOSITORY:
-            return 202, {"status": "ignored", "reason": "repository"}
-        number = _positive_int(root.get("number"), "number")
-        pull_request = _object(root.get("pull_request"), "pull_request")
-        base = _object(pull_request.get("base"), "pull_request.base")
-        head = _object(pull_request.get("head"), "pull_request.head")
-        base_repo = _object(base.get("repo"), "pull_request.base.repo")
-        if base.get("ref") != BASE_REF or base_repo.get("id") != REPOSITORY_ID:
-            return 202, {"status": "ignored", "reason": "base"}
-        base_sha = _require_sha(_string(base.get("sha"), "base.sha"), "event base SHA")
-        head_sha = _require_sha(_string(head.get("sha"), "head.sha"), "event head SHA")
-        installation = _object(root.get("installation"), "installation")
-        installation_id = _positive_int(installation.get("id"), "installation.id")
-
-        try:
-            budget = GitHubWorkBudget.start()
-            token = self.api.installation_token(installation_id, budget)
-            current = self._pull_request(token, number, budget)
-            if current.base_sha != base_sha or current.head_sha != head_sha:
-                return 202, {"status": "ignored", "reason": "stale-or-closed"}
-            self._verify_context(token, current, budget)
-            return 200, {"status": "validated", "head_sha": head_sha}
-        except (ServiceError, VerificationError, OSError):
-            return 202, {"status": "blocked", "reason": "verification"}
-
     def _handle_workflow_run(self, root: dict[str, object]) -> tuple[int, dict[str, object]]:
         if root.get("action") != "completed":
             return 202, {"status": "ignored", "reason": "action"}
@@ -1119,7 +1375,9 @@ class WebhookApplication:
         installation = _object(root.get("installation"), "installation")
         installation_id = _positive_int(installation.get("id"), "installation.id")
 
+        token: str | None = None
         try:
+            self._bind_installation(installation_id)
             budget = GitHubWorkBudget.start()
             token = self.api.installation_token(installation_id, budget)
             run = self.api.request_json(
@@ -1180,17 +1438,22 @@ class WebhookApplication:
             return 200, {"status": "completed", "conclusion": "success", "head_sha": head_sha}
         except (ServiceError, VerificationError, OSError):
             return 202, {"status": "blocked", "reason": "verification"}
+        finally:
+            if token is not None:
+                self.api.release_installation_token(token)
 
-    def handle_webhook(self, headers: Mapping[str, str], body: bytes) -> tuple[int, dict[str, object]]:
+    def _verified_envelope(
+        self, headers: Mapping[str, str], body: bytes
+    ) -> QueuedVerification | tuple[int, dict[str, object]]:
+        if len(body) > MAX_WEBHOOK_BYTES:
+            return 413, {"error": "webhook payload too large"}
         signature = headers.get("x-hub-signature-256", "")
         expected = "sha256=" + hmac.new(self.config.webhook_secret, body, hashlib.sha256).hexdigest()
         if not hmac.compare_digest(signature, expected):
             return 401, {"error": "invalid webhook signature"}
-        if len(body) > MAX_WEBHOOK_BYTES:
-            return 413, {"error": "webhook payload too large"}
         event = headers.get("x-github-event", "")
         delivery = headers.get("x-github-delivery", "")
-        if event not in {"pull_request", "workflow_run"}:
+        if event != "workflow_run":
             return 202, {"status": "ignored", "reason": "event"}
         delivery_marker = (
             hashlib.sha256(delivery.encode("utf-8", "replace")).hexdigest()[:12]
@@ -1200,17 +1463,66 @@ class WebhookApplication:
         try:
             payload = json.loads(body)
             root = _object(payload, "payload")
-            if event == "pull_request":
-                result = self._handle_pull_request(root)
-            else:
-                result = self._handle_workflow_run(root)
-            print(
-                f"webhook event={event} delivery={delivery_marker} result={result[1].get('status', 'error')}",
-                file=sys.stderr,
+            workflow_run = _object(root.get("workflow_run"), "workflow_run")
+            run_id = _positive_int(workflow_run.get("id"), "workflow_run.id")
+            run_attempt = _positive_int(
+                workflow_run.get("run_attempt"), "workflow_run.run_attempt"
             )
-            return result
+            head_repository = _object(
+                workflow_run.get("head_repository"), "workflow_run.head_repository"
+            )
+            head_repository_id = _positive_int(
+                head_repository.get("id"), "workflow_run.head_repository.id"
+            )
         except (ServiceError, VerificationError, UnicodeDecodeError, json.JSONDecodeError) as error:
             return 400, {"error": str(error)}
+        return QueuedVerification(
+            root=root,
+            delivery_marker=delivery_marker,
+            key=(run_id, run_attempt),
+            head_repository_id=head_repository_id,
+        )
+
+    def handle_webhook(self, headers: Mapping[str, str], body: bytes) -> tuple[int, dict[str, object]]:
+        """Synchronous adapter for deterministic policy tests; HTTP uses enqueue_webhook."""
+        envelope = self._verified_envelope(headers, body)
+        if isinstance(envelope, tuple):
+            return envelope  # type: ignore[return-value]
+        result = self._handle_workflow_run(envelope.root)
+        print(
+            "webhook event=workflow_run "
+            f"delivery={envelope.delivery_marker} result={result[1].get('status', 'error')}",
+            file=sys.stderr,
+        )
+        return result
+
+    def enqueue_webhook(
+        self, headers: Mapping[str, str], body: bytes
+    ) -> tuple[int, dict[str, object]]:
+        envelope = self._verified_envelope(headers, body)
+        if isinstance(envelope, tuple):
+            return envelope  # type: ignore[return-value]
+        with self._queue_lock:
+            if not self._queue_accepting:
+                return 503, {"error": "verification queue is closed; manually redeliver"}
+            if envelope.key in self._pending_keys:
+                return 202, {"status": "queued"}
+            head_pending = self._pending_by_head_repository.get(
+                envelope.head_repository_id, 0
+            )
+            if head_pending >= MAX_PENDING_PER_HEAD_REPOSITORY:
+                return 503, {
+                    "error": "head repository verification limit reached; manually redeliver"
+                }
+            try:
+                self._work_queue.put_nowait(envelope)
+            except queue.Full:
+                return 503, {"error": "verification queue is full; manually redeliver"}
+            self._pending_keys.add(envelope.key)
+            self._pending_by_head_repository[envelope.head_repository_id] = head_pending + 1
+            self._queue_pending += 1
+            self._start_verification_workers_locked()
+        return 202, {"status": "queued"}
 
 
 class BoundedThreadingHTTPServer(ThreadingHTTPServer):
@@ -1224,12 +1536,13 @@ class BoundedThreadingHTTPServer(ThreadingHTTPServer):
         server_address: tuple[str, int],
         handler_class: type[BaseHTTPRequestHandler],
         *,
-        max_workers: int = MAX_CONCURRENT_REQUESTS,
+        max_workers: int = MAX_CONCURRENT_CONNECTIONS,
     ) -> None:
         if max_workers <= 0:
             raise ValueError("max_workers must be positive")
         self._worker_slots = threading.BoundedSemaphore(max_workers)
         self._worker_lock = threading.Lock()
+        self._admitted: dict[socket.socket, bool] = {}
         self.active_workers = 0
         self.peak_active_workers = 0
         self.worker_errors = 0
@@ -1237,6 +1550,36 @@ class BoundedThreadingHTTPServer(ThreadingHTTPServer):
 
     def process_request(self, request: socket.socket, client_address: tuple[str, int]) -> None:
         if not self._worker_slots.acquire(blocking=False):
+            oldest_incomplete: socket.socket | None = None
+            with self._worker_lock:
+                for admitted, complete in self._admitted.items():
+                    if not complete:
+                        oldest_incomplete = admitted
+                        break
+            if oldest_incomplete is not None:
+                try:
+                    oldest_incomplete.shutdown(socket.SHUT_RDWR)
+                except OSError:
+                    pass
+            acquired = oldest_incomplete is not None and self._worker_slots.acquire(
+                timeout=EVICTION_HANDOFF_TIMEOUT_SECONDS
+            )
+            if acquired:
+                with self._worker_lock:
+                    self._admitted[request] = False
+                    self.active_workers += 1
+                    self.peak_active_workers = max(
+                        self.peak_active_workers, self.active_workers
+                    )
+                try:
+                    super().process_request(request, client_address)
+                except BaseException:
+                    with self._worker_lock:
+                        self._admitted.pop(request, None)
+                        self.active_workers -= 1
+                    self._worker_slots.release()
+                    raise
+                return
             try:
                 request.settimeout(WRITE_TIMEOUT_SECONDS)
                 request.sendall(
@@ -1248,12 +1591,14 @@ class BoundedThreadingHTTPServer(ThreadingHTTPServer):
             self.shutdown_request(request)
             return
         with self._worker_lock:
+            self._admitted[request] = False
             self.active_workers += 1
             self.peak_active_workers = max(self.peak_active_workers, self.active_workers)
         try:
             super().process_request(request, client_address)
         except BaseException:
             with self._worker_lock:
+                self._admitted.pop(request, None)
                 self.active_workers -= 1
             self._worker_slots.release()
             raise
@@ -1265,8 +1610,14 @@ class BoundedThreadingHTTPServer(ThreadingHTTPServer):
             super().process_request_thread(request, client_address)
         finally:
             with self._worker_lock:
+                self._admitted.pop(request, None)
                 self.active_workers -= 1
             self._worker_slots.release()
+
+    def mark_io_complete(self, request: socket.socket) -> None:
+        with self._worker_lock:
+            if request in self._admitted:
+                self._admitted[request] = True
 
     def handle_error(self, request: socket.socket, client_address: tuple[str, int]) -> None:
         with self._worker_lock:
@@ -1334,6 +1685,9 @@ class _Handler(BaseHTTPRequestHandler):
 
     def do_GET(self) -> None:  # noqa: N802
         self._cancel_deadline()
+        marker = getattr(self.server, "mark_io_complete", None)
+        if marker is not None:
+            marker(self.request)
         if self.path == "/healthz":
             self._send(200, {"status": "ok"})
         elif self.path == "/readyz" and getattr(self.application, "ready", False) is True:
@@ -1372,7 +1726,10 @@ class _Handler(BaseHTTPRequestHandler):
             self._send(400, {"error": "truncated request body"})
             return
         headers = {key.lower(): value for key, value in self.headers.items()}
-        status, document = self.application.handle_webhook(headers, body)
+        status, document = self.application.enqueue_webhook(headers, body)
+        marker = getattr(self.server, "mark_io_complete", None)
+        if marker is not None:
+            marker(self.request)
         self._send(status, document)
 
     def log_message(self, format_string: str, *arguments: object) -> None:
@@ -1398,6 +1755,8 @@ def main() -> int:
         pass
     finally:
         server.server_close()
+        if not application.close():
+            print("ambush assurance verification queue did not drain cleanly", file=sys.stderr)
     return 0
 
 

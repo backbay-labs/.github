@@ -37,8 +37,9 @@ The App manifest requests only the repository permissions needed by this path:
   base/head/test-merge context matches;
 - `checks:write` to create and converge the required successful check run.
 
-It subscribes only to `pull_request` and `workflow_run` and is private. Install
-it only on Ambush. No OAuth user authorization is requested.
+It subscribes only to `workflow_run` and is private. `pull_requests:read`
+remains necessary to resolve each exact run to a live base/head/test-merge
+identity. Install it only on Ambush. No OAuth user authorization is requested.
 
 ## Activation blocker: canonical whole-workflow bytes are not final
 
@@ -77,42 +78,46 @@ fail-closed and must not be activated until:
 
 These are future authorized steps, not commands executed by this package:
 
-1. Reserve the Railway service/domain without activating the branch rule.
+1. Reserve the Railway service/domain without deploying the assurance image.
 2. Replace `https://ambush-assurance.example.invalid/webhook` in
    `github-app-manifest.json` with the Railway public origin plus `/webhook`,
    register the private App, and record the returned numeric App `id`, PEM, and
    webhook secret. Install it only on `backbay-labs/ambush`.
-3. Deploy the exact reviewed activation commit with `GITHUB_APP_ID`,
-   `GITHUB_WEBHOOK_SECRET`, and `GITHUB_APP_PRIVATE_KEY` sealed. Require
-   `/healthz` for liveness and `/readyz` for successful local key proof plus a
-   hardened `GET /app` response whose ID equals `GITHUB_APP_ID`.
-4. After the topology blocker is fixed and its exact bytes are pinned, run a
-   harmless Ambush PR. Confirm that PR deliveries and incomplete/failed runs
-   create no required context, then confirm only the exact successful
-   `pull_request` attempt with both dedicated jobs creates
-   `completed/success` on the PR head. Confirm its `app.id` equals the returned
-   App ID. GitHub requires a recent check before it can be selected as the
-   expected source.
-5. Render and review one protection payload. Prefer the repository ruleset:
+3. After the topology blocker is fixed and its exact bytes are pinned, render
+   and review the G2-only ruleset from the exact activation commit. Create that
+   App-pinned ruleset on `main` before deploying G2. This intentionally blocks
+   merges: no old service can issue the new generation-specific context.
 
    ```bash
    python3 ambush-assurance/rulesets/render_app_ruleset.py \
-     --app-id RETURNED_GITHUB_APP_ID > /tmp/ambush-app-ruleset.json
-   jq . /tmp/ambush-app-ruleset.json
+     --app-id RETURNED_GITHUB_APP_ID > /tmp/ambush-g2-only.json
+   jq . /tmp/ambush-g2-only.json
    gh api --method POST \
      -H "X-GitHub-Api-Version: 2026-03-10" \
      repos/backbay-labs/ambush/rulesets \
-     --input /tmp/ambush-app-ruleset.json
+     --input /tmp/ambush-g2-only.json
    ```
 
-   The exact endpoint is `POST /repos/backbay-labs/ambush/rulesets`.
+   The exact initial-activation endpoint is
+   `POST /repos/backbay-labs/ambush/rulesets`. Initial activation is G2-only;
+   there is no G1 service or context to bridge.
+4. Deploy the exact matching G2 image with `GITHUB_APP_ID`,
+   `GITHUB_WEBHOOK_SECRET`, and `GITHUB_APP_PRIVATE_KEY` sealed. Require
+   `/healthz` for liveness and `/readyz` for successful local key proof plus a
+   hardened `GET /app` response whose ID equals `GITHUB_APP_ID`.
+5. Run a harmless Ambush PR. Confirm the App has no `pull_request` subscription
+   and incomplete/failed runs create no required context, then confirm only the exact successful
+   `pull_request` attempt with both dedicated jobs creates
+   `completed/success` on the PR head. Confirm its `app.id` equals the returned
+   App ID and that its context exactly equals the ruleset's G2 requirement.
    `render_app_ruleset.py` emits an integer `integration_id` equal to the
    returned App ID and the exact generation-specific check context derived from
    policy, transitions, verifier, service, generation helper, canonical
-   workflow, Dockerfile, Docker ignore rules, Railway config, and App-manifest
-   bytes; it rejects zero or placeholder IDs.
+   workflow, both enforcement renderers, Dockerfile, Docker ignore rules,
+   Railway config, and App-manifest bytes; it rejects zero or placeholder IDs.
 
-6. If repository rulesets unexpectedly fail, render the equivalent legacy
+6. If repository rulesets unexpectedly fail during initial activation, render
+   and apply the equivalent legacy G2-only
    public-Free branch protection instead:
 
    ```bash
@@ -133,6 +138,56 @@ These are future authorized steps, not commands executed by this package:
 Do not enable both payloads without reviewing their combined rule behavior.
 The ruleset is preferred because it is explicit, inspectable, and does not
 replace an entire legacy branch-protection document.
+
+### No-gap generation rotation
+
+Every later G1-to-G2 rollout uses one existing ruleset ID and this exact order.
+The rule moves first; the image moves second.
+Never deploy G2 before the bridge rule is active.
+
+1. Render the G1+G2 bridge payload from the reviewed G2 package, passing the
+   exact 64-hex G1 generation digest. Both contexts are pinned to the same App
+   ID:
+
+   ```bash
+   python3 ambush-assurance/rulesets/render_app_ruleset.py \
+     --app-id RETURNED_GITHUB_APP_ID \
+     --prior-generation G1_GENERATION_DIGEST > /tmp/ambush-g1-g2-bridge.json
+   jq . /tmp/ambush-g1-g2-bridge.json
+   ```
+
+2. PUT the bridge payload to the exact existing ruleset ID, then GET that same
+   object and verify both exact contexts and App IDs before proceeding:
+
+   ```bash
+   gh api --method PUT \
+     -H "X-GitHub-Api-Version: 2026-03-10" \
+     repos/backbay-labs/ambush/rulesets/EXACT_RULESET_ID \
+     --input /tmp/ambush-g1-g2-bridge.json
+   gh api \
+     -H "X-GitHub-Api-Version: 2026-03-10" \
+     repos/backbay-labs/ambush/rulesets/EXACT_RULESET_ID
+   ```
+
+   The exact update endpoint is
+   `PUT /repos/backbay-labs/ambush/rulesets/EXACT_RULESET_ID`. GitHub's update
+   verb is `PUT`, not `PATCH`. G1 success alone no longer satisfies all required
+   checks, so the safe bridge state is blocked until G2 succeeds.
+3. Deploy the G2 image with the identical generation digest and sealed
+   configuration. G1 may continue to issue G1 while replacement occurs, but it
+   cannot satisfy the bridge by itself.
+4. Verify G2 `/readyz` and an exact-head G2 success while the bridge is still
+   active. Confirm both required contexts, both App IDs, and the deployed
+   generation digest.
+5. PUT the G2-only payload to the same exact ruleset ID and GET it again to
+   verify that only G2 remains. Never delete/recreate the rule during rotation.
+
+The executable renderer rejects malformed or same-as-current prior digests.
+The state-machine contract is: G1-only before the rollout; G1+G2 before and
+during deploy; G2-only only after readiness and a real G2 check. An old G1
+success cannot satisfy either intermediate bridge requirements or the final
+G2-only rule. The legacy branch-protection renderer supports the same
+`--prior-generation` bridge if that fallback is already the active mechanism.
 
 ## Consequences of the minimal active rule
 
@@ -155,14 +210,15 @@ required check under strict base-current policy. Therefore:
 - if Railway or GitHub's API is unavailable, or verification fails, the check
   remains absent. Merge is blocked, which is the intended failure mode.
 - any reviewed policy, transition, verifier, service, generation-helper,
-  canonical-workflow, Dockerfile, Docker-ignore, Railway-config, or App-manifest
-  byte change produces a new required context. Deploy the new image and
-  review/update the ruleset payload; the safe interim state is blocked, never
-  acceptance via an old success.
+  enforcement-renderer, canonical-workflow, Dockerfile, Docker-ignore,
+  Railway-config, or App-manifest byte change produces a new required context.
+  Apply the G1+G2 bridge first, deploy the new image second, prove it third, and
+  remove G1 last. The safe interim state is blocked, never acceptance via an old
+  success.
 
-The service handles `opened`, `reopened`, and `synchronize`, not `merge_group`.
-Do not enable GitHub merge queue without adding and testing a separate
-merge-group binding design.
+The service handles only `workflow_run:completed`, not `merge_group`. Do not
+enable GitHub merge queue without adding and testing a separate merge-group
+binding design.
 
 ## Two-step non-monotonic review path
 
@@ -171,14 +227,14 @@ An invariant deletion or rename cannot be authorized in the Ambush PR. First:
 1. Merge a separately reviewed `.github` PR adding an exact, expiring
    `transitions.toml` record bound to the Ambush repository ID, current base
    SHA, exact candidate head SHA, and SHA-256 of the trusted `policy.toml`, then
-   deploy that reviewed policy image and update the ruleset to its newly
-   rendered generation-specific context. A PR number may be stored only as
-   audit metadata.
+   apply its G1+G2 bridge ruleset before deploying that reviewed policy image.
+   Verify G2 readiness and success before reducing the same rule to G2-only. A
+   PR number may be stored only as audit metadata.
 2. Synchronize the Ambush PR. The App permits only the record's exact removals
    and requires its declared replacement IDs to exist.
-3. After the Ambush PR merges, immediately merge and deploy a `.github` PR that
-   updates the minimum floor when appropriate, deletes the spent transition,
-   and rotates the ruleset to that next generated context.
+3. After the Ambush PR merges, immediately merge a `.github` PR that updates the
+   minimum floor when appropriate and deletes the spent transition. Again apply
+   its bridge first, deploy second, verify third, and reduce to G2-only last.
 
 If `main` or the candidate head advances before step 2, the commit-bound
 authorization stops matching; review a new external transition for the new
@@ -219,7 +275,7 @@ a fork PR and verify all of the following at the exact head SHA:
 - local Actions emits the same name but cannot satisfy the App-pinned rule, and
   a success from an older assurance generation cannot satisfy the newly
   rendered context;
-- the PR event alone creates or patches no required check;
+- a `pull_request` event is unsubscribed/ignored and performs no API work;
 - wrong workflow path, head SHA, or run event cannot promote it;
 - missing, duplicate, mixed-attempt, failed, cancelled, or skipped gate jobs
   leave it absent;
