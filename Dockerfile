@@ -4,6 +4,7 @@ ENV PYTHONDONTWRITEBYTECODE=1 \
     PYTHONUNBUFFERED=1
 
 WORKDIR /app
+COPY Dockerfile railway.toml /app/
 COPY ambush-assurance/ /app/ambush-assurance/
 
 USER 65534:65534

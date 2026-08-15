@@ -1,0 +1,25 @@
+name: CI
+on: [pull_request]
+jobs:
+  mapping-contract:
+    name: mapping-contract (${{ github.sha }})
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - name: Mapping gate
+        shell: /usr/bin/env -i PATH=/usr/bin:/bin:/usr/sbin:/sbin /bin/bash --noprofile --norc -e -o pipefail {0}
+        run: tools/check-mapping.sh
+  negative-registry-contract:
+    name: negative-registry-contract (${{ github.sha }})
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - name: Negative registry gate
+        shell: /usr/bin/env -i PATH=/usr/bin:/bin:/usr/sbin:/sbin /bin/bash --noprofile --norc -e -o pipefail {0}
+        run: tools/check-negative-registry.sh

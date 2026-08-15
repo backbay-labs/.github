@@ -2,7 +2,9 @@ from __future__ import annotations
 
 import importlib.util
 from pathlib import Path
+import shutil
 import sys
+import tempfile
 import unittest
 
 
@@ -36,10 +38,11 @@ class AppRulesetTests(unittest.TestCase):
         self.assertTrue(pull_request["parameters"]["require_last_push_approval"])
         self.assertEqual(status_checks["type"], "required_status_checks")
         self.assertTrue(status_checks["parameters"]["strict_required_status_checks_policy"])
-        self.assertEqual(
-            status_checks["parameters"]["required_status_checks"],
-            [{"context": "ambush-external-assurance", "integration_id": 4242}],
-        )
+        required_checks = status_checks["parameters"]["required_status_checks"]
+        self.assertEqual(len(required_checks), 1)
+        self.assertEqual(required_checks[0]["integration_id"], 4242)
+        context = required_checks[0]["context"]
+        self.assertRegex(context, r"^ambush-external-assurance / g-[0-9a-f]{64}$")
 
     def test_manifest_is_minimal_and_has_no_user_oauth(self) -> None:
         import json
@@ -60,6 +63,9 @@ class AppRulesetTests(unittest.TestCase):
 
     def test_legacy_branch_protection_is_also_app_pinned(self) -> None:
         document = branch_protection.payload(4242)
+        expected_context = ruleset.payload(4242)["rules"][1]["parameters"][
+            "required_status_checks"
+        ][0]["context"]
 
         self.assertTrue(document["enforce_admins"])
         self.assertEqual(
@@ -67,12 +73,68 @@ class AppRulesetTests(unittest.TestCase):
             {
                 "strict": True,
                 "contexts": [],
-                "checks": [{"context": "ambush-external-assurance", "app_id": 4242}],
+                "checks": [{"context": expected_context, "app_id": 4242}],
             },
         )
         self.assertEqual(
             document["required_pull_request_reviews"]["required_approving_review_count"], 1
         )
+
+    def test_required_context_rotates_for_each_external_assurance_generation_input(self) -> None:
+        package_files = (
+            "policy.toml",
+            "transitions.toml",
+            "check.py",
+            "service.py",
+            "generation.py",
+            "canonical/ci.yml",
+            "github-app-manifest.json",
+        )
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary) / "repository/ambush-assurance"
+            generation_files = {
+                **{relative: (PACKAGE_ROOT / relative, root / relative) for relative in package_files},
+                "Dockerfile": (PACKAGE_ROOT.parent / "Dockerfile", root.parent / "Dockerfile"),
+                "railway.toml": (
+                    PACKAGE_ROOT.parent / "railway.toml",
+                    root.parent / "railway.toml",
+                ),
+            }
+            for source, destination in generation_files.values():
+                destination.parent.mkdir(parents=True, exist_ok=True)
+                shutil.copy2(source, destination)
+
+            original = ruleset.payload(4242, package_root=root)
+            original_context = original["rules"][1]["parameters"]["required_status_checks"][0][
+                "context"
+            ]
+            self.assertNotEqual(original_context, "ambush-external-assurance")
+            self.assertEqual(
+                branch_protection.payload(4242, package_root=root)["required_status_checks"][
+                    "checks"
+                ][0]["context"],
+                original_context,
+            )
+
+            for relative, (_, path) in generation_files.items():
+                with self.subTest(relative=relative):
+                    original_bytes = path.read_bytes()
+                    path.write_bytes(original_bytes + b"\n# next reviewed generation\n")
+                    rotated = ruleset.payload(4242, package_root=root)
+                    rotated_context = rotated["rules"][1]["parameters"][
+                        "required_status_checks"
+                    ][0]["context"]
+                    self.assertNotEqual(rotated_context, original_context)
+                    self.assertNotIn(
+                        original_context,
+                        [
+                            check["context"]
+                            for check in rotated["rules"][1]["parameters"][
+                                "required_status_checks"
+                            ]
+                        ],
+                    )
+                    path.write_bytes(original_bytes)
 
 
 if __name__ == "__main__":

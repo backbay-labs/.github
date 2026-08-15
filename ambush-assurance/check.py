@@ -15,9 +15,12 @@ import hashlib
 import os
 from pathlib import Path
 import re
+import selectors
 import shutil
+import stat
 import subprocess
 import sys
+import time
 import tomllib
 from typing import Iterable, Mapping, Protocol, Sequence
 
@@ -28,6 +31,9 @@ WORKFLOW_JOB_ID = re.compile(r"^[A-Za-z_][A-Za-z0-9_-]*$")
 SEMANTIC_ID = re.compile(r"^[A-Z][A-Z0-9]*(?:-[A-Z0-9]+)+$")
 MAP_ROW = re.compile(rb"^\|\s*`([A-Z][A-Z0-9]*(?:-[A-Z0-9]+)+)`\s*\|")
 REGULAR_MODES = frozenset({"100644", "100755"})
+LOCAL_GIT_TIMEOUT_SECONDS = 15.0
+MAX_LOCAL_GIT_OUTPUT_BYTES = 32 * 1024 * 1024
+MAX_CANONICAL_WORKFLOW_BYTES = 2 * 1024 * 1024
 
 
 class VerificationError(RuntimeError):
@@ -63,6 +69,8 @@ class Policy:
 @dataclasses.dataclass(frozen=True)
 class ExecutionPolicy:
     workflow_path: str
+    canonical_workflow_path: str
+    canonical_workflow: bytes
     workflow_sha256: str
     mapping_script_path: str
     mapping_script_sha256: str
@@ -100,6 +108,7 @@ class VerificationResult:
     added_invariants: frozenset[str]
     added_omissions: frozenset[str]
     transition_id: str | None
+    transition_expires_at: dt.datetime | None
 
 
 class Snapshot(Protocol):
@@ -147,7 +156,7 @@ class GitSnapshot:
         if object_type != "commit":
             raise _fail(f"{label} revision is {object_type!r}, not a commit")
 
-    def _git(self, *arguments: str, input_bytes: bytes | None = None) -> bytes:
+    def _git(self, *arguments: str) -> bytes:
         environment = {
             "PATH": "/usr/bin:/bin:/usr/local/bin:/opt/homebrew/bin",
             "LC_ALL": "C",
@@ -170,18 +179,72 @@ class GitSnapshot:
             os.fspath(self.repository),
             *arguments,
         ]
-        completed = subprocess.run(
+        process = subprocess.Popen(
             command,
-            input=input_bytes,
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
+            stdin=subprocess.DEVNULL,
             env=environment,
-            check=False,
         )
-        if completed.returncode != 0:
-            diagnostic = completed.stderr.decode("utf-8", "replace").strip()
+        assert process.stdout is not None and process.stderr is not None
+        streams = {process.stdout: bytearray(), process.stderr: bytearray()}
+        selector = selectors.DefaultSelector()
+        for stream in streams:
+            selector.register(stream, selectors.EVENT_READ)
+        deadline = time.monotonic() + LOCAL_GIT_TIMEOUT_SECONDS
+        total = 0
+        failure: VerificationError | None = None
+        try:
+            while selector.get_map():
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    failure = _fail(f"{self.label}: trusted git object read exceeded its timeout")
+                    break
+                events = selector.select(remaining)
+                if not events:
+                    failure = _fail(f"{self.label}: trusted git object read exceeded its timeout")
+                    break
+                for key, _ in events:
+                    stream = key.fileobj
+                    chunk = os.read(stream.fileno(), min(65536, MAX_LOCAL_GIT_OUTPUT_BYTES - total + 1))
+                    if not chunk:
+                        selector.unregister(stream)
+                        continue
+                    total += len(chunk)
+                    if total > MAX_LOCAL_GIT_OUTPUT_BYTES:
+                        failure = _fail(
+                            f"{self.label}: trusted git object read exceeded its output limit"
+                        )
+                        break
+                    streams[stream].extend(chunk)
+                if failure is not None:
+                    break
+        finally:
+            selector.close()
+        if failure is not None:
+            process.kill()
+            process.stdout.close()
+            process.stderr.close()
+            process.wait(timeout=1)
+            raise failure
+        try:
+            return_code = process.wait(
+                timeout=max(0.001, deadline - time.monotonic())
+            )
+        except subprocess.TimeoutExpired as error:
+            process.kill()
+            process.stdout.close()
+            process.stderr.close()
+            process.wait(timeout=1)
+            raise _fail(f"{self.label}: trusted git object read exceeded its timeout") from error
+        stdout = bytes(streams[process.stdout])
+        stderr = bytes(streams[process.stderr])
+        process.stdout.close()
+        process.stderr.close()
+        if return_code != 0:
+            diagnostic = stderr.decode("utf-8", "replace").strip()
             raise _fail(f"{self.label}: trusted git object read failed: {diagnostic}")
-        return completed.stdout
+        return stdout
 
     def entries(self, paths: Sequence[str]) -> dict[str, TreeEntry]:
         for path in paths:
@@ -331,6 +394,7 @@ def load_policy(path: Path) -> Policy:
         return value
 
     workflow_path = execution_string("workflow_path")
+    canonical_workflow_path = execution_string("canonical_workflow_path")
     mapping_script_path = execution_string("mapping_script_path")
     negative_script_path = execution_string("negative_script_path")
     for execution_path in (workflow_path, mapping_script_path, negative_script_path):
@@ -339,6 +403,8 @@ def load_policy(path: Path) -> Policy:
         (".yml", ".yaml")
     ):
         raise _fail("policy.execution.workflow_path must be a workflow YAML path")
+    if canonical_workflow_path != "canonical/ci.yml":
+        raise _fail("policy.execution.canonical_workflow_path must equal 'canonical/ci.yml'")
 
     workflow_sha256 = execution_string("workflow_sha256")
     mapping_script_sha256 = execution_string("mapping_script_sha256")
@@ -364,6 +430,20 @@ def load_policy(path: Path) -> Policy:
         raise _fail("execution job names must also be canonical workflow job IDs")
     if mapping_command != mapping_script_path or negative_command != negative_script_path:
         raise _fail("each externally pinned gate command must be exactly its executable script path")
+    canonical_path = path.parent / canonical_workflow_path
+    try:
+        canonical_metadata = canonical_path.lstat()
+    except OSError as error:
+        raise _fail("external canonical workflow fixture is unavailable") from error
+    if not stat.S_ISREG(canonical_metadata.st_mode):
+        raise _fail("external canonical workflow fixture must be a regular file")
+    if canonical_metadata.st_size > MAX_CANONICAL_WORKFLOW_BYTES:
+        raise _fail("external canonical workflow fixture exceeds its size limit")
+    canonical_workflow = canonical_path.read_bytes()
+    if len(canonical_workflow) != canonical_metadata.st_size:
+        raise _fail("external canonical workflow fixture changed while it was read")
+    if hashlib.sha256(canonical_workflow).hexdigest() != workflow_sha256:
+        raise _fail("policy workflow_sha256 is not derived from the canonical workflow fixture")
     return Policy(
         repository=repository,
         repository_id=repository_id,
@@ -373,6 +453,8 @@ def load_policy(path: Path) -> Policy:
         minimum=SemanticSets(minimum_invariants, minimum_omissions),
         execution=ExecutionPolicy(
             workflow_path=workflow_path,
+            canonical_workflow_path=canonical_workflow_path,
+            canonical_workflow=canonical_workflow,
             workflow_sha256=workflow_sha256,
             mapping_script_path=mapping_script_path,
             mapping_script_sha256=mapping_script_sha256,
@@ -591,67 +673,16 @@ def reject_reserved_check_spoof(snapshot: Snapshot, policy: Policy) -> None:
                     )
 
 
-def _verify_gate_job(
-    workflow: bytes,
-    job_name: str,
-    command: str,
-    shell: str,
-    label: str,
-) -> None:
-    encoded_job = re.escape(job_name.encode("ascii"))
-    starts = list(re.finditer(rb"(?m)^  " + encoded_job + rb":\s*(?:#.*)?$", workflow))
-    if len(starts) != 1:
-        raise _fail(f"candidate: pinned workflow must define exactly one {label} job {job_name!r}")
-    start = starts[0].end()
-    next_job = re.search(rb"(?m)^  [A-Za-z_][A-Za-z0-9_-]*:\s*(?:#.*)?$", workflow[start:])
-    end = start + next_job.start() if next_job is not None else len(workflow)
-    job = workflow[start:end]
-    if re.search(rb"(?m)^    (?:if|continue-on-error):", job):
-        raise _fail(f"candidate: required {label} job cannot be conditional or continue-on-error")
-    if re.search(rb"(?m)^    name:", job):
-        raise _fail(
-            f"candidate: required {label} job cannot override its externally pinned runtime name"
-        )
-    if len(re.findall(rb"(?m)^    runs-on:\s*ubuntu-24\.04\s*$", job)) != 1:
-        raise _fail(f"candidate: required {label} job must use a fresh ubuntu-24.04 runner")
-    steps = list(re.finditer(rb"(?m)^      - ", job))
-    if len(steps) != 2:
-        raise _fail(f"candidate: required {label} job must contain only checkout and the gate step")
-    checkout = job[steps[0].start() : steps[1].start()]
-    if len(re.findall(rb"(?m)^        uses:\s*actions/checkout@[0-9a-f]{40}\s*$", checkout)) != 1:
-        raise _fail(f"candidate: required {label} job must use a commit-pinned checkout")
-    if len(re.findall(rb"(?m)^          persist-credentials:\s*false\s*$", checkout)) != 1:
-        raise _fail(f"candidate: required {label} checkout must disable persisted credentials")
-    if re.search(rb"(?m)^        (?:if|continue-on-error|run):", checkout):
-        raise _fail(f"candidate: required {label} checkout step must be unconditional and code-free")
-
-    encoded_command = command.encode("utf-8")
-    runs = list(
-        re.finditer(rb"(?m)^        run:\s*" + re.escape(encoded_command) + rb"\s*$", job)
-    )
-    if len(runs) != 1:
-        raise _fail(f"candidate: required {label} job must run exactly {command!r}")
-    run_start = runs[0].start()
-    prior_steps = list(re.finditer(rb"(?m)^      - ", job[:run_start]))
-    if not prior_steps:
-        raise _fail(f"candidate: required {label} command is not in a canonical workflow step")
-    step_start = prior_steps[-1].start()
-    next_step = re.search(rb"(?m)^      - ", job[runs[0].end() :])
-    step_end = runs[0].end() + next_step.start() if next_step is not None else len(job)
-    step = job[step_start:step_end]
-    if re.search(rb"(?m)^        (?:if|continue-on-error):", step):
-        raise _fail(f"candidate: required {label} step cannot be conditional or continue-on-error")
-    if step_start != steps[1].start() or re.search(rb"(?m)^        uses:", step):
-        raise _fail(f"candidate: required {label} gate must be the only post-checkout step")
-    encoded_shell = shell.encode("utf-8")
-    if len(re.findall(rb"(?m)^        shell:\s*" + re.escape(encoded_shell) + rb"\s*$", step)) != 1:
-        raise _fail(f"candidate: required {label} gate must use its externally pinned shell")
-
-
 def verify_execution_binding(snapshot: Snapshot, policy: Policy) -> None:
     execution = policy.execution
+    workflow = snapshot.read_regular_blob(execution.workflow_path)
+    if workflow != execution.canonical_workflow:
+        raise _fail(
+            f"{snapshot.label}: workflow does not match the external canonical reviewed workflow bytes"
+        )
+    if hashlib.sha256(workflow).hexdigest() != execution.workflow_sha256:
+        raise _fail(f"{snapshot.label}: canonical CI workflow SHA-256 does not match")
     pinned = (
-        (execution.workflow_path, execution.workflow_sha256, "CI workflow"),
         (execution.mapping_script_path, execution.mapping_script_sha256, "mapping script"),
         (execution.negative_script_path, execution.negative_script_sha256, "negative-registry script"),
     )
@@ -665,26 +696,6 @@ def verify_execution_binding(snapshot: Snapshot, policy: Policy) -> None:
     for script_path in (execution.mapping_script_path, execution.negative_script_path):
         if snapshot.regular_blob_mode(script_path) != "100755":
             raise _fail(f"{snapshot.label}: required gate script must have executable mode 100755")
-
-    workflow = contents[execution.workflow_path]
-    try:
-        workflow.decode("utf-8", "strict")
-    except UnicodeDecodeError as error:
-        raise _fail(f"{snapshot.label}: pinned workflow must be UTF-8") from error
-    _verify_gate_job(
-        workflow,
-        execution.mapping_job_name,
-        execution.mapping_command,
-        execution.mapping_shell,
-        "mapping",
-    )
-    _verify_gate_job(
-        workflow,
-        execution.negative_job_name,
-        execution.negative_command,
-        execution.negative_shell,
-        "negative-registry",
-    )
 
     expected_commands = {
         execution.mapping_command: 0,
@@ -783,7 +794,14 @@ def verify_snapshots(
                 f"trusted transition {transition.transition_id!r} is present but this candidate uses no "
                 "non-monotonic authorization"
             )
-        return VerificationResult(base_sets, candidate_sets, added_invariants, added_omissions, None)
+        return VerificationResult(
+            base_sets,
+            candidate_sets,
+            added_invariants,
+            added_omissions,
+            None,
+            None,
+        )
 
     if transition is None:
         raise _fail(
@@ -815,6 +833,7 @@ def verify_snapshots(
         added_invariants,
         added_omissions,
         transition.transition_id,
+        transition.expires_at,
     )
 
 

@@ -5,12 +5,18 @@ from __future__ import annotations
 
 import argparse
 import json
+from pathlib import Path
 import sys
 
+PACKAGE_ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(PACKAGE_ROOT))
+from generation import generation_check_name  # noqa: E402
 
-def payload(app_id: int) -> dict[str, object]:
+
+def payload(app_id: int, *, package_root: Path = PACKAGE_ROOT) -> dict[str, object]:
     if app_id <= 0:
         raise ValueError("GitHub App ID must be positive")
+    check_name = generation_check_name(package_root=package_root)
     return {
         "name": "Ambush externally anchored assurance",
         "target": "branch",
@@ -40,7 +46,7 @@ def payload(app_id: int) -> dict[str, object]:
                     "do_not_enforce_on_create": False,
                     "required_status_checks": [
                         {
-                            "context": "ambush-external-assurance",
+                            "context": check_name,
                             "integration_id": app_id,
                         }
                     ],

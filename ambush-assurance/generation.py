@@ -1,0 +1,89 @@
+#!/usr/bin/env python3
+"""Derive the externally required check context from the reviewed release bytes."""
+
+from __future__ import annotations
+
+import hashlib
+from pathlib import Path
+import stat
+
+
+CHECK_NAME_PREFIX = "ambush-external-assurance"
+MAX_GENERATION_FILE_BYTES = 8 * 1024 * 1024
+GENERATION_FILES = (
+    "policy.toml",
+    "transitions.toml",
+    "check.py",
+    "service.py",
+    "generation.py",
+    "canonical/ci.yml",
+    "github-app-manifest.json",
+    "Dockerfile",
+    "railway.toml",
+)
+
+
+class GenerationError(RuntimeError):
+    """The installed external assurance generation is incomplete or unsafe."""
+
+
+def _read_regular(path: Path) -> bytes:
+    try:
+        metadata = path.lstat()
+    except OSError as error:
+        raise GenerationError(f"assurance generation input is unavailable: {path}") from error
+    if not stat.S_ISREG(metadata.st_mode):
+        raise GenerationError(f"assurance generation input is not a regular file: {path}")
+    if metadata.st_size > MAX_GENERATION_FILE_BYTES:
+        raise GenerationError(f"assurance generation input exceeds its size limit: {path}")
+    try:
+        contents = path.read_bytes()
+    except OSError as error:
+        raise GenerationError(f"assurance generation input cannot be read: {path}") from error
+    if len(contents) != metadata.st_size:
+        raise GenerationError(f"assurance generation input changed while it was read: {path}")
+    return contents
+
+
+def generation_digest(
+    *,
+    package_root: Path | None = None,
+    policy_path: Path | None = None,
+    transitions_path: Path | None = None,
+) -> str:
+    root = (package_root or Path(__file__).resolve().parent).resolve(strict=True)
+    actual_policy_path = policy_path or root / "policy.toml"
+    paths = {
+        "policy.toml": actual_policy_path,
+        "transitions.toml": transitions_path or root / "transitions.toml",
+        "check.py": root / "check.py",
+        "service.py": root / "service.py",
+        "generation.py": root / "generation.py",
+        "canonical/ci.yml": actual_policy_path.parent / "canonical/ci.yml",
+        "github-app-manifest.json": root / "github-app-manifest.json",
+        "Dockerfile": root.parent / "Dockerfile",
+        "railway.toml": root.parent / "railway.toml",
+    }
+    digest = hashlib.sha256(b"ambush-external-assurance-generation-v1\0")
+    for label in GENERATION_FILES:
+        encoded_label = label.encode("utf-8")
+        contents = _read_regular(paths[label])
+        digest.update(len(encoded_label).to_bytes(4, "big"))
+        digest.update(encoded_label)
+        digest.update(len(contents).to_bytes(8, "big"))
+        digest.update(contents)
+    return digest.hexdigest()
+
+
+def generation_check_name(
+    *,
+    package_root: Path | None = None,
+    policy_path: Path | None = None,
+    transitions_path: Path | None = None,
+) -> str:
+    digest = generation_digest(
+        package_root=package_root,
+        policy_path=policy_path,
+        transitions_path=transitions_path,
+    )
+    return f"{CHECK_NAME_PREFIX} / g-{digest}"

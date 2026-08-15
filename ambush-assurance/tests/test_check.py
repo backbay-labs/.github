@@ -10,6 +10,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from unittest import mock
 
 
 PACKAGE_ROOT = Path(__file__).resolve().parents[1]
@@ -33,13 +34,16 @@ PINNED_SHELL = (
 def _workflow(*, mapping_job_extra: str = "", mapping_step_extra: str = "") -> str:
     return (
         "name: CI\non: [pull_request]\njobs:\n"
-        f"  mapping-contract:\n{mapping_job_extra}    runs-on: ubuntu-24.04\n    steps:\n"
+        f"  mapping-contract:\n    name: mapping-contract (${{{{ github.sha }}}})\n"
+        f"{mapping_job_extra}    runs-on: ubuntu-24.04\n    steps:\n"
         "      - name: Checkout\n"
         "        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1\n"
         "        with:\n          persist-credentials: false\n"
         f"      - name: Mapping gate\n{mapping_step_extra}        shell: {PINNED_SHELL}\n"
         "        run: tools/check-mapping.sh\n"
-        "  negative-registry-contract:\n    runs-on: ubuntu-24.04\n    steps:\n"
+        "  negative-registry-contract:\n"
+        "    name: negative-registry-contract (${{ github.sha }})\n"
+        "    runs-on: ubuntu-24.04\n    steps:\n"
         "      - name: Checkout\n"
         "        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1\n"
         "        with:\n          persist-credentials: false\n"
@@ -118,6 +122,11 @@ class GitFixture:
 
     def write_policy(self, invariants: set[str], omissions: set[str]) -> None:
         workflow = (self.repository / ".github/workflows/ci.yml").read_bytes()
+        canonical_workflow = self.root / "canonical/ci.yml"
+        if not canonical_workflow.exists():
+            canonical_workflow.parent.mkdir(parents=True, exist_ok=True)
+            canonical_workflow.write_bytes(workflow)
+        reviewed_workflow = canonical_workflow.read_bytes()
         mapping_script = (self.repository / "tools/check-mapping.sh").read_bytes()
         negative_script = (self.repository / "tools/check-negative-registry.sh").read_bytes()
         self.policy_path.write_text(
@@ -138,7 +147,8 @@ class GitFixture:
             f"omissions = {_toml_array(omissions)}\n\n"
             "[execution]\n"
             'workflow_path = ".github/workflows/ci.yml"\n'
-            f'workflow_sha256 = "{hashlib.sha256(workflow).hexdigest()}"\n'
+            'canonical_workflow_path = "canonical/ci.yml"\n'
+            f'workflow_sha256 = "{hashlib.sha256(reviewed_workflow).hexdigest()}"\n'
             'mapping_script_path = "tools/check-mapping.sh"\n'
             f'mapping_script_sha256 = "{hashlib.sha256(mapping_script).hexdigest()}"\n'
             'mapping_job_name = "mapping-contract"\n'
@@ -371,8 +381,30 @@ class ExternalAssuranceTests(unittest.TestCase):
         self.fixture.write_policy({INVARIANT_A, INVARIANT_B}, {OMISSION_A})
         candidate = self.fixture.commit("externally hashed but conditional mapping gate")
 
-        with self.assertRaisesRegex(assurance.VerificationError, "cannot be conditional"):
+        with self.assertRaisesRegex(assurance.VerificationError, "canonical reviewed workflow bytes"):
             self.fixture.verify(self.base, candidate)
+
+    def test_policy_hash_repin_cannot_authorize_noncanonical_workflow_modifiers(self) -> None:
+        mutations = {
+            "spaced conditional": _workflow(mapping_job_extra="    if : ${{ false }}\n"),
+            "job container": _workflow(mapping_job_extra="    container: attacker/image\n"),
+            "checkout ref": _workflow().replace(
+                "          persist-credentials: false\n",
+                "          persist-credentials: false\n          ref: attacker\n",
+                1,
+            ),
+            "working directory": _workflow(mapping_step_extra="        working-directory: /tmp\n"),
+            "YAML merge": _workflow(mapping_job_extra="    <<: *attacker\n"),
+        }
+        for label, workflow in mutations.items():
+            with self.subTest(label=label):
+                self.fixture.write(".github/workflows/ci.yml", workflow)
+                self.fixture.write_policy({INVARIANT_A, INVARIANT_B}, {OMISSION_A})
+                candidate = self.fixture.commit(f"noncanonical workflow: {label}")
+                with self.assertRaisesRegex(
+                    assurance.VerificationError, "canonical reviewed workflow bytes"
+                ):
+                    self.fixture.verify(self.base, candidate)
 
     def test_even_externally_hashed_gate_step_cannot_continue_on_error(self) -> None:
         self.fixture.write(
@@ -382,7 +414,7 @@ class ExternalAssuranceTests(unittest.TestCase):
         self.fixture.write_policy({INVARIANT_A, INVARIANT_B}, {OMISSION_A})
         candidate = self.fixture.commit("externally hashed but nonblocking mapping gate")
 
-        with self.assertRaisesRegex(assurance.VerificationError, "continue-on-error"):
+        with self.assertRaisesRegex(assurance.VerificationError, "canonical reviewed workflow bytes"):
             self.fixture.verify(self.base, candidate)
 
     def test_duplicate_gate_command_on_another_workflow_surface_is_rejected(self) -> None:
@@ -405,6 +437,12 @@ class ExternalAssuranceTests(unittest.TestCase):
         with self.assertRaisesRegex(assurance.VerificationError, "executable mode 100755"):
             self.fixture.verify(self.base, candidate)
 
+    def test_local_git_adapter_has_fail_closed_output_cap(self) -> None:
+        snapshot = assurance.GitSnapshot(self.fixture.repository, self.base, "fixture")
+        with mock.patch.object(assurance, "MAX_LOCAL_GIT_OUTPUT_BYTES", 64):
+            with self.assertRaisesRegex(assurance.VerificationError, "output limit"):
+                snapshot.read_regular_blob("docs/assurance/MAPPING.md")
+
 
 class PackageContractTests(unittest.TestCase):
     def test_reference_policy_contains_59_invariants_and_5_omissions(self) -> None:
@@ -413,7 +451,7 @@ class PackageContractTests(unittest.TestCase):
         self.assertEqual(len(policy.minimum.omissions), 5)
         self.assertEqual(
             policy.execution.workflow_sha256,
-            "7e880a0c7eeec71da6d37f19589d30f7095990db08198198e047d3c19fe92d4c",
+            "b4b50e17fb35c73333dd091515c8b2242431f852850b085b67c292ce51f2d269",
         )
         self.assertEqual(policy.execution.mapping_job_name, "mapping-contract")
         self.assertEqual(policy.execution.negative_job_name, "negative-registry-contract")

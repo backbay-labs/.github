@@ -90,15 +90,15 @@ omissions = [
   "OMIT-RUNTIME-RELEASE-CANONICALIZATION-UNREACHABLE",
 ]
 
-# This pin records the reviewed Phase 285 bytes. The current Ambush workflow
-# still runs both gates inside `panic-contract` and therefore deliberately does
-# not satisfy the two distinct job names below. Activation requires a reviewed
-# Ambush topology split, followed by a `.github` PR that updates workflow_sha256
-# to those exact final bytes. Script hashes change only through the same
-# external review path.
+# This generic package is deliberately non-activatable. The canonical fixture
+# is the minimal reviewed topology contract, not the complete Ambush CI file.
+# Activation requires replacing canonical/ci.yml with the exact final complete
+# Ambush workflow and updating this derived hash in a separate reviewed commit.
+# Script hashes change only through that same external review path.
 [execution]
 workflow_path = ".github/workflows/ci.yml"
-workflow_sha256 = "7e880a0c7eeec71da6d37f19589d30f7095990db08198198e047d3c19fe92d4c"
+canonical_workflow_path = "canonical/ci.yml"
+workflow_sha256 = "b4b50e17fb35c73333dd091515c8b2242431f852850b085b67c292ce51f2d269"
 mapping_script_path = "tools/check-mapping.sh"
 mapping_script_sha256 = "ef84337e1c46b418951a2b2f085e7cbec911c9c4e65b9e0eef0c84925586c6c3"
 mapping_job_name = "mapping-contract"

@@ -2,6 +2,8 @@ from __future__ import annotations
 
 import base64
 import contextlib
+import dataclasses
+import datetime as dt
 import hashlib
 import hmac
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -9,10 +11,13 @@ import json
 import io
 from pathlib import Path
 import shutil
+import socket
+import struct
 import subprocess
 import sys
 import tempfile
 import threading
+import time
 import unittest
 from unittest import mock
 import urllib.parse
@@ -41,14 +46,18 @@ PINNED_SHELL = (
 )
 CI_WORKFLOW = (
     b"name: CI\non: [pull_request]\njobs:\n"
-    b"  mapping-contract:\n    runs-on: ubuntu-24.04\n    steps:\n"
+    b"  mapping-contract:\n"
+    b"    name: mapping-contract (${{ github.sha }})\n"
+    b"    runs-on: ubuntu-24.04\n    steps:\n"
     b"      - name: Checkout\n"
     b"        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1\n"
     b"        with:\n          persist-credentials: false\n"
     b"      - name: Mapping gate\n"
     + f"        shell: {PINNED_SHELL}\n".encode()
     + b"        run: tools/check-mapping.sh\n"
-    b"  negative-registry-contract:\n    runs-on: ubuntu-24.04\n    steps:\n"
+    b"  negative-registry-contract:\n"
+    b"    name: negative-registry-contract (${{ github.sha }})\n"
+    b"    runs-on: ubuntu-24.04\n    steps:\n"
     b"      - name: Checkout\n"
     b"        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1\n"
     b"        with:\n          persist-credentials: false\n"
@@ -140,8 +149,9 @@ class FakeGitHubState:
         self.run_event = "pull_request"
         self.run_status = "completed"
         self.run_conclusion = "success"
-        self.run_head_sha = MERGE_SHA
+        self.run_head_sha = HEAD_SHA
         self.run_pull_requests: list[dict[str, object]] = []
+        self.api_app_id = APP_ID
         self.empty_check_get_barrier: threading.Barrier | None = None
         self.empty_check_get_waiters = 0
         self.check_post_barrier: threading.Barrier | None = None
@@ -150,14 +160,14 @@ class FakeGitHubState:
         self.jobs: list[dict[str, object]] = [
             {
                 "id": 1,
-                "name": "mapping-contract",
+                "name": f"mapping-contract ({MERGE_SHA})",
                 "status": "completed",
                 "conclusion": "success",
                 "run_attempt": RUN_ATTEMPT,
             },
             {
                 "id": 2,
-                "name": "negative-registry-contract",
+                "name": f"negative-registry-contract ({MERGE_SHA})",
                 "status": "completed",
                 "conclusion": "success",
                 "run_attempt": RUN_ATTEMPT,
@@ -207,6 +217,12 @@ class FakeGitHubHandler(BaseHTTPRequestHandler):
         parsed = urllib.parse.urlparse(self.path)
         path = parsed.path
         self.state.requests.append((method, self.path, body))
+        if method == "GET" and path == "/app":
+            if self.headers.get("Authorization") != "Bearer test.jwt.signature":
+                self._send(401, {"message": "wrong app JWT"})
+            else:
+                self._send(200, {"id": self.state.api_app_id, "slug": "fixture-app"})
+            return
         if method == "POST" and path == "/app/installations/99/access_tokens":
             self._send(201, {"token": "installation-token", "expires_at": "2099-01-01T00:00:00Z"})
             return
@@ -408,6 +424,8 @@ class ServiceIntegrationTests(unittest.TestCase):
         root = Path(self.temporary.name)
         self.policy = root / "policy.toml"
         self.transitions = root / "transitions.toml"
+        (root / "canonical").mkdir()
+        (root / "canonical/ci.yml").write_bytes(CI_WORKFLOW)
         self.policy.write_text(
             "schema_version = 1\n"
             'repository = "backbay-labs/ambush"\n'
@@ -426,6 +444,7 @@ class ServiceIntegrationTests(unittest.TestCase):
             f"omissions = {_toml_array({OMISSION_A})}\n\n"
             "[execution]\n"
             'workflow_path = ".github/workflows/ci.yml"\n'
+            'canonical_workflow_path = "canonical/ci.yml"\n'
             f'workflow_sha256 = "{hashlib.sha256(CI_WORKFLOW).hexdigest()}"\n'
             'mapping_script_path = "tools/check-mapping.sh"\n'
             f'mapping_script_sha256 = "{hashlib.sha256(MAPPING_SCRIPT).hexdigest()}"\n'
@@ -453,7 +472,7 @@ class ServiceIntegrationTests(unittest.TestCase):
         self.config = service.Config(
             app_id=APP_ID,
             webhook_secret=WEBHOOK_SECRET,
-            private_key_pem=b"test key is patched",
+            private_key_pem=TEST_RSA_PRIVATE_KEY,
             api_url=api_url,
             policy_path=self.policy,
             transitions_path=self.transitions,
@@ -461,8 +480,9 @@ class ServiceIntegrationTests(unittest.TestCase):
             allow_insecure_loopback=True,
         )
         self.jwt_patch = mock.patch.object(service, "create_app_jwt", return_value="test.jwt.signature")
-        self.jwt_patch.start()
+        self.jwt_mock = self.jwt_patch.start()
         self.application = service.WebhookApplication(self.config)
+        self.state.requests.clear()
 
     def tearDown(self) -> None:
         self.jwt_patch.stop()
@@ -493,7 +513,7 @@ class ServiceIntegrationTests(unittest.TestCase):
     def workflow_payload(
         self,
         *,
-        head_sha: str = MERGE_SHA,
+        head_sha: str = HEAD_SHA,
         base_sha: str = BASE_SHA,
         path: str = ".github/workflows/ci.yml",
         event: str = "pull_request",
@@ -581,7 +601,7 @@ class ServiceIntegrationTests(unittest.TestCase):
         captured = stdout.getvalue() + stderr.getvalue() + json.dumps(response)
         self.assertNotIn("installation-token", captured)
         self.assertNotIn("test.jwt.signature", captured)
-        self.assertNotIn("test key is patched", captured)
+        self.assertNotIn("BEGIN RSA PRIVATE KEY", captured)
 
     def test_invalid_signature_is_rejected_without_github_requests(self) -> None:
         body = self.payload()
@@ -591,6 +611,34 @@ class ServiceIntegrationTests(unittest.TestCase):
 
         self.assertEqual(status, 401)
         self.assertEqual(self.state.requests, [])
+
+    def test_unusable_rsa_private_key_is_rejected_at_application_startup(self) -> None:
+        invalid_config = service.Config(
+            app_id=self.config.app_id,
+            webhook_secret=self.config.webhook_secret,
+            private_key_pem=b"not an RSA private key",
+            api_url=self.config.api_url,
+            policy_path=self.config.policy_path,
+            transitions_path=self.config.transitions_path,
+            port=self.config.port,
+            allow_insecure_loopback=True,
+        )
+        with self.assertRaisesRegex(service.ServiceError, "private key"):
+            service.WebhookApplication(invalid_config)
+
+    def test_application_startup_proves_the_configured_key_can_sign(self) -> None:
+        self.jwt_mock.reset_mock()
+
+        application = service.WebhookApplication(self.config)
+
+        self.assertTrue(application.ready)
+        self.jwt_mock.assert_called_once_with(APP_ID, TEST_RSA_PRIVATE_KEY)
+
+    def test_application_startup_rejects_a_valid_key_for_the_wrong_app_identity(self) -> None:
+        self.state.api_app_id = APP_ID + 1
+
+        with self.assertRaisesRegex(service.ServiceError, "App identity"):
+            service.WebhookApplication(self.config)
 
     def test_repo_event_action_and_base_ref_are_bound_before_authentication(self) -> None:
         cases = [
@@ -637,7 +685,7 @@ class ServiceIntegrationTests(unittest.TestCase):
         self.state.checks.append(
             {
                 "id": 55,
-                "name": service.CHECK_NAME,
+                "name": self.application.check_name,
                 "external_id": external_id,
                 "head_sha": HEAD_SHA,
                 "app": {"id": 15368},
@@ -841,6 +889,21 @@ class ServiceIntegrationTests(unittest.TestCase):
         self.assertEqual(decoded["head"], ["fork-owner:feature"])
         self.assertEqual(decoded["base"], ["main"])
 
+    def test_run_head_is_pr_head_and_both_job_names_bind_live_test_merge(self) -> None:
+        body = self.workflow_payload()
+        self.assertEqual(json.loads(body)["workflow_run"]["head_sha"], HEAD_SHA)
+        self.assertEqual(
+            [job["name"] for job in self.state.jobs],
+            [
+                f"mapping-contract ({MERGE_SHA})",
+                f"negative-registry-contract ({MERGE_SHA})",
+            ],
+        )
+
+        status, response = self.handle_workflow(body)
+
+        self.assertEqual((status, response["conclusion"]), (200, "success"))
+
     def test_merge_commit_parent_or_protected_blob_mismatch_never_writes(self) -> None:
         cases = ("parents", "protected-blob")
         for case in cases:
@@ -868,7 +931,7 @@ class ServiceIntegrationTests(unittest.TestCase):
         self.state.checks.append(
             {
                 "id": 55,
-                "name": service.CHECK_NAME,
+                "name": self.application.check_name,
                 "external_id": external_id,
                 "head_sha": HEAD_SHA,
                 "app": {"id": 15368},
@@ -889,7 +952,7 @@ class ServiceIntegrationTests(unittest.TestCase):
             self.state.checks.append(
                 {
                     "id": check_id,
-                    "name": service.CHECK_NAME,
+                    "name": self.application.check_name,
                     "external_id": external_id,
                     "head_sha": HEAD_SHA,
                     "app": {"id": 15368},
@@ -900,7 +963,7 @@ class ServiceIntegrationTests(unittest.TestCase):
         self.state.checks.append(
             {
                 "id": 500,
-                "name": service.CHECK_NAME,
+                "name": self.application.check_name,
                 "external_id": external_id,
                 "head_sha": HEAD_SHA,
                 "app": {"id": APP_ID},
@@ -921,9 +984,57 @@ class ServiceIntegrationTests(unittest.TestCase):
         pages = [
             urllib.parse.parse_qs(urllib.parse.urlparse(request[1]).query).get("page")
             for request in self.state.requests
-            if request[0] == "GET" and request[1].endswith("check-runs?check_name=ambush-external-assurance&filter=all&per_page=100&page=2")
+            if request[0] == "GET"
+            and urllib.parse.urlparse(request[1]).path.endswith("/check-runs")
+            and urllib.parse.parse_qs(urllib.parse.urlparse(request[1]).query).get("check_name")
+            == [self.application.check_name]
+            and urllib.parse.parse_qs(urllib.parse.urlparse(request[1]).query).get("page")
+            == ["2"]
         ]
         self.assertEqual(pages, [["2"]])
+
+    def test_transition_expiring_during_check_inventory_never_starts_success_write(self) -> None:
+        original_verify = service.verify_snapshots
+        expires = dt.datetime.now(dt.timezone.utc) + dt.timedelta(seconds=0.02)
+
+        def expiring_result(*arguments: object, **keywords: object):
+            result = original_verify(*arguments, **keywords)
+            return dataclasses.replace(
+                result,
+                transition_id="reviewed-transition",
+                transition_expires_at=expires,
+            )
+
+        def delayed_empty_inventory(*arguments: object, **keywords: object):
+            time.sleep(0.05)
+            return []
+
+        with mock.patch.object(service, "verify_snapshots", side_effect=expiring_result), mock.patch.object(
+            self.application, "_list_checks", side_effect=delayed_empty_inventory
+        ), mock.patch.object(service, "MIN_TRANSITION_WRITE_TTL_SECONDS", 0.001):
+            status, response = self.handle_workflow()
+
+        self.assertEqual((status, response["status"]), (202, "blocked"))
+        self.assertFalse(
+            any(
+                request[:2] == ("POST", "/repos/backbay-labs/ambush/check-runs")
+                or request[0] == "PATCH"
+                for request in self.state.requests
+            )
+        )
+
+    def test_success_summary_binds_execution_and_generation_without_candidate_bytes(self) -> None:
+        status, response = self.handle_workflow()
+
+        self.assertEqual((status, response["conclusion"]), (200, "success"))
+        [check] = self.app_checks()
+        summary = check["output"]["summary"]
+        self.assertIn("run_id=777", summary)
+        self.assertIn(f"attempt={RUN_ATTEMPT}", summary)
+        self.assertIn(f"merge_sha={MERGE_SHA}", summary)
+        self.assertIn("transition=none", summary)
+        self.assertIn(f"generation={self.application.generation_digest}", summary)
+        self.assertNotIn(MAPPING_SCRIPT.decode(), summary)
 
     def test_check_total_count_mismatch_fails_without_write(self) -> None:
         self.state.check_total_override = 1
@@ -939,7 +1050,7 @@ class ServiceIntegrationTests(unittest.TestCase):
             [
                 {
                     "id": 501,
-                    "name": service.CHECK_NAME,
+                    "name": self.application.check_name,
                     "external_id": external_id,
                     "head_sha": HEAD_SHA,
                     "app": {"id": APP_ID},
@@ -948,7 +1059,7 @@ class ServiceIntegrationTests(unittest.TestCase):
                 },
                 {
                     "id": 502,
-                    "name": service.CHECK_NAME,
+                    "name": self.application.check_name,
                     "external_id": external_id,
                     "head_sha": HEAD_SHA,
                     "app": {"id": APP_ID},
@@ -1007,14 +1118,14 @@ class ServiceIntegrationTests(unittest.TestCase):
             )
         )
 
-    def test_external_identity_is_pr_independent_and_policy_digest_bound(self) -> None:
+    def test_external_identity_is_pr_independent_and_generation_bound(self) -> None:
         external_id = self.application._external_id(BASE_SHA, HEAD_SHA)
 
         self.assertNotIn(":17:", external_id)
         self.assertEqual(
             external_id,
-            f"ambush-assurance:v2:{service.REPOSITORY_ID}:{BASE_SHA}:{HEAD_SHA}:"
-            f"{hashlib.sha256(self.policy.read_bytes()).hexdigest()}",
+            f"ambush-assurance:v3:{service.REPOSITORY_ID}:{BASE_SHA}:{HEAD_SHA}:"
+            f"{self.application.generation_digest}",
         )
 
     def test_delivery_id_is_log_metadata_not_correctness_authority(self) -> None:
@@ -1065,6 +1176,126 @@ class ServiceIntegrationTests(unittest.TestCase):
         self.assertEqual(status, 413)
         self.assertEqual(self.state.requests, [])
 
+    def test_each_request_scoped_github_budget_exhaustion_writes_no_check(self) -> None:
+        cases = [
+            ("MAX_GITHUB_API_CALLS", 2),
+            ("MAX_GITHUB_RESPONSE_BYTES", 64),
+            ("MAX_GITHUB_TREE_ENTRIES", 1),
+            ("MAX_GITHUB_BLOBS", 0),
+            ("MAX_GITHUB_DECODED_BLOB_BYTES", 1),
+            ("MAX_GITHUB_WORK_SECONDS", 0.0),
+        ]
+        for setting, value in cases:
+            with self.subTest(setting=setting), mock.patch.object(service, setting, value):
+                self.state.checks.clear()
+                self.state.requests.clear()
+
+                status, response = self.handle_workflow()
+
+                self.assertEqual((status, response["status"]), (202, "blocked"))
+                self.assertEqual(self.app_checks(), [])
+                check_writes = [
+                    request
+                    for request in self.state.requests
+                    if request[0] == "PATCH"
+                    or request[:2] == ("POST", "/repos/backbay-labs/ambush/check-runs")
+                ]
+                self.assertEqual(check_writes, [])
+
+    def test_excessive_exact_duplicate_upserts_are_rejected_before_any_write(self) -> None:
+        external_id = self.application._external_id(BASE_SHA, HEAD_SHA)
+        self.state.checks.extend(
+            {
+                "id": 2000 + index,
+                "name": self.application.check_name,
+                "external_id": external_id,
+                "head_sha": HEAD_SHA,
+                "app": {"id": APP_ID},
+                "status": "in_progress",
+            }
+            for index in range(101)
+        )
+
+        status, response = self.handle_workflow()
+
+        self.assertEqual((status, response["status"]), (202, "blocked"))
+        self.assertTrue(all(check.get("status") == "in_progress" for check in self.app_checks()))
+        self.assertFalse(any(request[0] == "PATCH" for request in self.state.requests))
+
+
+class BoundedServerTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self.server = service.BoundedThreadingHTTPServer(
+            ("127.0.0.1", 0), service._Handler, max_workers=4
+        )
+        self.server.application = object()  # type: ignore[attr-defined]
+        self.thread = threading.Thread(target=self.server.serve_forever, daemon=True)
+        self.thread.start()
+
+    def tearDown(self) -> None:
+        self.server.shutdown()
+        self.server.server_close()
+        self.thread.join(timeout=5)
+
+    @property
+    def address(self) -> tuple[str, int]:
+        host, port = self.server.server_address
+        return str(host), int(port)
+
+    def test_24_partial_sockets_have_bounded_admission_and_absolute_header_deadline(self) -> None:
+        sockets: list[socket.socket] = []
+        with mock.patch.object(service, "HEADER_TIMEOUT_SECONDS", 0.25):
+            for _ in range(24):
+                connection = socket.create_connection(self.address, timeout=1)
+                connection.sendall(b"GET /healthz HTTP/1.1\r\nHost: fixture")
+                sockets.append(connection)
+
+            deadline = time.monotonic() + 2
+            while self.server.active_workers and time.monotonic() < deadline:
+                time.sleep(0.02)
+
+        try:
+            self.assertLessEqual(self.server.peak_active_workers, 4)
+            self.assertEqual(self.server.active_workers, 0)
+            with urllib.request.urlopen(
+                f"http://{self.address[0]}:{self.address[1]}/healthz", timeout=2
+            ) as response:
+                self.assertEqual(response.status, 200)
+        finally:
+            for connection in sockets:
+                connection.close()
+
+    def test_partial_body_has_absolute_read_deadline_and_releases_worker(self) -> None:
+        with mock.patch.object(service, "BODY_TIMEOUT_SECONDS", 0.2):
+            connection = socket.create_connection(self.address, timeout=1)
+            try:
+                connection.sendall(
+                    b"POST /webhook HTTP/1.1\r\nHost: fixture\r\n"
+                    b"Content-Length: 10\r\n\r\nx"
+                )
+                deadline = time.monotonic() + 2
+                while self.server.active_workers and time.monotonic() < deadline:
+                    time.sleep(0.02)
+                self.assertEqual(self.server.active_workers, 0)
+            finally:
+                connection.close()
+
+    def test_disconnect_during_response_is_expected_and_does_not_escape_worker(self) -> None:
+        for _ in range(12):
+            connection = socket.create_connection(self.address, timeout=1)
+            connection.sendall(b"GET /healthz HTTP/1.1\r\nHost: fixture\r\n\r\n")
+            connection.setsockopt(
+                socket.SOL_SOCKET,
+                socket.SO_LINGER,
+                struct.pack("ii", 1, 0),
+            )
+            connection.close()
+
+        deadline = time.monotonic() + 2
+        while self.server.active_workers and time.monotonic() < deadline:
+            time.sleep(0.02)
+        self.assertEqual(self.server.worker_errors, 0)
+
 
 class HealthHandlerTests(unittest.TestCase):
     def test_stdlib_rs256_jwt_has_valid_pkcs1_signature_and_bound_claims(self) -> None:
@@ -1110,6 +1341,22 @@ class HealthHandlerTests(unittest.TestCase):
         self.assertNotIn("pull_request_target", handler_source)
         self.assertNotIn("subprocess", handler_source)
 
+    def test_readyz_requires_an_initialized_signing_application(self) -> None:
+        server = ThreadingHTTPServer(("127.0.0.1", 0), service._Handler)
+        server.application = type("ReadyApplication", (), {"ready": True})()
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        try:
+            with urllib.request.urlopen(
+                f"http://127.0.0.1:{server.server_address[1]}/readyz", timeout=5
+            ) as response:
+                self.assertEqual(response.status, 200)
+                self.assertEqual(json.load(response), {"status": "ready"})
+        finally:
+            server.shutdown()
+            server.server_close()
+            thread.join(timeout=5)
+
     def test_github_api_caps_response_bytes_and_uses_timeout(self) -> None:
         config = service.Config(
             app_id=APP_ID,
@@ -1134,15 +1381,19 @@ class HealthHandlerTests(unittest.TestCase):
                 self.limit = limit
                 return b"x" * limit
 
+            def geturl(self) -> str:
+                return "https://api.github.invalid/meta"
+
         response = OversizedResponse()
+        api = service.GitHubApi(config)
         with mock.patch.object(service, "MAX_API_BYTES", 32), mock.patch.object(
-            service.urllib.request, "urlopen", return_value=response
-        ) as urlopen:
+            api._opener, "open", return_value=response
+        ) as open_request:
             with self.assertRaisesRegex(service.ServiceError, "size limit"):
-                service.GitHubApi(config).request_json("GET", "/meta", token="not-logged")
+                api.request_json("GET", "/meta", token="not-logged")
 
         self.assertEqual(response.limit, 33)
-        self.assertEqual(urlopen.call_args.kwargs["timeout"], 20)
+        self.assertEqual(open_request.call_args.kwargs["timeout"], 20)
 
     def test_github_api_rejects_remote_http_and_requires_explicit_loopback_mode(self) -> None:
         def config(api_url: str, *, allow_loopback: bool = False) -> service.Config:
@@ -1167,6 +1418,88 @@ class HealthHandlerTests(unittest.TestCase):
             service.GitHubApi(config("http://127.0.0.1:8080", allow_loopback=True))
 
         urlopen.assert_not_called()
+
+    def test_github_api_disables_environment_proxies(self) -> None:
+        config = service.Config(
+            app_id=APP_ID,
+            webhook_secret=WEBHOOK_SECRET,
+            private_key_pem=TEST_RSA_PRIVATE_KEY,
+            api_url="https://api.github.invalid",
+            policy_path=Path("policy.toml"),
+            transitions_path=Path("transitions.toml"),
+            port=8080,
+        )
+        real_builder = service.urllib.request.build_opener
+        with mock.patch.object(
+            service.urllib.request, "build_opener", wraps=real_builder
+        ) as build_opener:
+            service.GitHubApi(config)
+
+        proxy_handlers = [
+            handler
+            for handler in build_opener.call_args.args
+            if isinstance(handler, service.urllib.request.ProxyHandler)
+        ]
+        self.assertEqual(len(proxy_handlers), 1)
+        self.assertEqual(proxy_handlers[0].proxies, {})
+
+    def test_github_api_rejects_redirect_without_forwarding_bearer(self) -> None:
+        observed_authorization: list[str | None] = []
+
+        class RedirectTarget(BaseHTTPRequestHandler):
+            def do_GET(self) -> None:  # noqa: N802
+                observed_authorization.append(self.headers.get("Authorization"))
+                raw = b'{"redirected":true}'
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(raw)))
+                self.end_headers()
+                self.wfile.write(raw)
+
+            def log_message(self, format_string: str, *arguments: object) -> None:
+                pass
+
+        target = ThreadingHTTPServer(("127.0.0.1", 0), RedirectTarget)
+        target_thread = threading.Thread(target=target.serve_forever, daemon=True)
+        target_thread.start()
+        target_url = f"http://127.0.0.1:{target.server_address[1]}/stolen"
+
+        class RedirectSource(BaseHTTPRequestHandler):
+            def do_GET(self) -> None:  # noqa: N802
+                self.send_response(302)
+                self.send_header("Location", target_url)
+                self.send_header("Content-Length", "0")
+                self.end_headers()
+
+            def log_message(self, format_string: str, *arguments: object) -> None:
+                pass
+
+        source = ThreadingHTTPServer(("127.0.0.1", 0), RedirectSource)
+        source_thread = threading.Thread(target=source.serve_forever, daemon=True)
+        source_thread.start()
+        try:
+            config = service.Config(
+                app_id=APP_ID,
+                webhook_secret=WEBHOOK_SECRET,
+                private_key_pem=TEST_RSA_PRIVATE_KEY,
+                api_url=f"http://127.0.0.1:{source.server_address[1]}",
+                policy_path=Path("policy.toml"),
+                transitions_path=Path("transitions.toml"),
+                port=8080,
+                allow_insecure_loopback=True,
+            )
+            with self.assertRaisesRegex(service.ServiceError, "redirect"):
+                service.GitHubApi(config).request_json(
+                    "GET", "/meta", token="must-not-cross-origin"
+                )
+            self.assertEqual(observed_authorization, [])
+        finally:
+            source.shutdown()
+            source.server_close()
+            source_thread.join(timeout=5)
+            target.shutdown()
+            target.server_close()
+            target_thread.join(timeout=5)
 
 
 class CryptoDifferentialTests(unittest.TestCase):

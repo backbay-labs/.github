@@ -18,7 +18,9 @@ import json
 import os
 from pathlib import Path
 import re
+import socket
 import sys
+import threading
 import time
 from typing import Mapping, Sequence
 import urllib.error
@@ -37,16 +39,31 @@ from check import (
     verify_execution_binding,
     verify_snapshots,
 )
+from generation import CHECK_NAME_PREFIX, GenerationError, generation_digest
 
 
 REPOSITORY = "backbay-labs/ambush"
 REPOSITORY_ID = 1205258890
 BASE_REF = "main"
-CHECK_NAME = "ambush-external-assurance"
+CHECK_NAME = CHECK_NAME_PREFIX
 ALLOWED_ACTIONS = frozenset({"opened", "reopened", "synchronize"})
 MAX_WEBHOOK_BYTES = 2 * 1024 * 1024
 MAX_API_BYTES = 32 * 1024 * 1024
 MAX_API_PAGES = 1000
+MAX_GITHUB_API_CALLS = 512
+MAX_GITHUB_RESPONSE_BYTES = 128 * 1024 * 1024
+MAX_GITHUB_TREE_ENTRIES = 200_000
+MAX_GITHUB_BLOBS = 2048
+MAX_GITHUB_DECODED_BLOB_BYTES = 64 * 1024 * 1024
+MAX_GITHUB_WORK_SECONDS = 50.0
+MAX_CHECK_WRITES = 32
+MAX_CHECK_WRITE_RESPONSE_BYTES = 256 * 1024
+MIN_TRANSITION_WRITE_TTL_SECONDS = 20.0
+MAX_CONCURRENT_REQUESTS = 8
+CONNECTION_QUEUE_SIZE = 32
+HEADER_TIMEOUT_SECONDS = 3.0
+BODY_TIMEOUT_SECONDS = 5.0
+WRITE_TIMEOUT_SECONDS = 5.0
 HEX_OBJECT_ID = re.compile(r"^[0-9a-f]{40}$")
 
 
@@ -58,6 +75,106 @@ class ApiError(ServiceError):
     def __init__(self, status: int) -> None:
         super().__init__(f"GitHub API request failed closed with HTTP {status}")
         self.status = status
+
+
+class _RejectRedirects(urllib.request.HTTPRedirectHandler):
+    def redirect_request(
+        self,
+        request: urllib.request.Request,
+        file_pointer: object,
+        code: int,
+        message: str,
+        headers: object,
+        new_url: str,
+    ) -> None:
+        return None
+
+
+def _url_origin(url: str) -> tuple[str, str, int]:
+    parsed = urllib.parse.urlparse(url)
+    try:
+        port = parsed.port
+    except ValueError as error:
+        raise ServiceError("GitHub API URL has an invalid port") from error
+    if not parsed.scheme or parsed.hostname is None:
+        raise ServiceError("GitHub API URL has no origin")
+    if port is None:
+        port = 443 if parsed.scheme == "https" else 80
+    return parsed.scheme.lower(), parsed.hostname.lower(), port
+
+
+@dataclasses.dataclass
+class GitHubWorkBudget:
+    """One webhook's aggregate, fail-closed GitHub work allowance."""
+
+    deadline: float
+    max_api_calls: int
+    max_response_bytes: int
+    max_tree_entries: int
+    max_blobs: int
+    max_decoded_blob_bytes: int
+    api_calls: int = 0
+    response_bytes: int = 0
+    tree_entries: int = 0
+    blobs: int = 0
+    decoded_blob_bytes: int = 0
+
+    @classmethod
+    def start(cls) -> "GitHubWorkBudget":
+        return cls(
+            deadline=time.monotonic() + MAX_GITHUB_WORK_SECONDS,
+            max_api_calls=MAX_GITHUB_API_CALLS,
+            max_response_bytes=MAX_GITHUB_RESPONSE_BYTES,
+            max_tree_entries=MAX_GITHUB_TREE_ENTRIES,
+            max_blobs=MAX_GITHUB_BLOBS,
+            max_decoded_blob_bytes=MAX_GITHUB_DECODED_BLOB_BYTES,
+        )
+
+    def check_deadline(self) -> None:
+        if time.monotonic() >= self.deadline:
+            raise ServiceError("request-scoped GitHub work deadline was exhausted")
+
+    def timeout(self, maximum: float = 20.0) -> float:
+        self.check_deadline()
+        return max(0.001, min(maximum, self.deadline - time.monotonic()))
+
+    def _consume(self, field: str, maximum: int, amount: int, label: str) -> None:
+        if amount < 0:
+            raise ServiceError("request-scoped GitHub work accounting was invalid")
+        self.check_deadline()
+        updated = int(getattr(self, field)) + amount
+        if updated > maximum:
+            raise ServiceError(f"request-scoped GitHub {label} budget was exhausted")
+        setattr(self, field, updated)
+
+    def consume_api_call(self) -> None:
+        self._consume("api_calls", self.max_api_calls, 1, "API-call")
+
+    def consume_response_bytes(self, amount: int) -> None:
+        self._consume("response_bytes", self.max_response_bytes, amount, "response-byte")
+
+    def consume_tree_entries(self, amount: int) -> None:
+        self._consume("tree_entries", self.max_tree_entries, amount, "tree-entry")
+
+    def consume_blob(self, decoded_bytes: int) -> None:
+        self._consume("blobs", self.max_blobs, 1, "blob-count")
+        self._consume(
+            "decoded_blob_bytes",
+            self.max_decoded_blob_bytes,
+            decoded_bytes,
+            "decoded-blob-byte",
+        )
+
+    def reserve_check_writes(self, count: int) -> None:
+        if count < 0 or count > MAX_CHECK_WRITES:
+            raise ServiceError("required-check convergence exceeds the bounded write limit")
+        self._consume("api_calls", self.max_api_calls, count, "API-call")
+        self._consume(
+            "response_bytes",
+            self.max_response_bytes,
+            count * MAX_CHECK_WRITE_RESPONSE_BYTES,
+            "response-byte",
+        )
 
 
 @dataclasses.dataclass(frozen=True)
@@ -230,6 +347,7 @@ class GitHubApi:
             bool(parsed.netloc)
             and parsed.username is None
             and parsed.password is None
+            and parsed.path in {"", "/"}
             and not parsed.query
             and not parsed.fragment
         )
@@ -241,6 +359,12 @@ class GitHubApi:
             raise ServiceError(
                 "GITHUB_API_URL must use HTTPS; HTTP is allowed only for explicit loopback tests"
             )
+        self._api_url = config.api_url.rstrip("/")
+        self._origin = _url_origin(self._api_url)
+        self._opener = urllib.request.build_opener(
+            urllib.request.ProxyHandler({}),
+            _RejectRedirects(),
+        )
 
     def request_value(
         self,
@@ -249,14 +373,27 @@ class GitHubApi:
         *,
         token: str,
         body: Mapping[str, object] | None = None,
+        budget: GitHubWorkBudget | None = None,
+        prebudgeted: bool = False,
+        response_limit: int | None = None,
     ) -> object:
         if not path.startswith("/") or path.startswith("//"):
             raise ServiceError("GitHub API path must be an absolute origin-relative path")
         encoded = None
         if body is not None:
             encoded = json.dumps(body, separators=(",", ":"), sort_keys=True).encode("utf-8")
+        actual_response_limit = MAX_API_BYTES if response_limit is None else response_limit
+        if actual_response_limit <= 0 or actual_response_limit > MAX_API_BYTES:
+            raise ServiceError("GitHub API response limit is invalid")
+        if budget is not None:
+            budget.check_deadline()
+            if not prebudgeted:
+                budget.consume_api_call()
+        request_url = self._api_url + path
+        if _url_origin(request_url) != self._origin:
+            raise ServiceError("GitHub API request escaped the configured origin")
         request = urllib.request.Request(
-            self.config.api_url + path,
+            request_url,
             data=encoded,
             method=method,
             headers={
@@ -268,22 +405,35 @@ class GitHubApi:
             },
         )
         try:
-            with urllib.request.urlopen(request, timeout=20) as response:
-                raw = response.read(MAX_API_BYTES + 1)
+            timeout = budget.timeout() if budget is not None else 20
+            with self._opener.open(request, timeout=timeout) as response:
+                raw = response.read(actual_response_limit + 1)
                 status = response.status
+                final_url = response.geturl()
         except urllib.error.HTTPError as error:
-            error.read(8193)
+            raw_error = error.read(min(actual_response_limit, 8192) + 1)
+            if budget is not None and not prebudgeted:
+                budget.consume_response_bytes(len(raw_error))
+            if 300 <= error.code < 400:
+                raise ServiceError("GitHub API redirect was rejected") from error
             raise ApiError(error.code) from error
         except (OSError, TimeoutError) as error:
             raise ServiceError(f"GitHub API transport failed: {error}") from error
-        if len(raw) > MAX_API_BYTES:
+        if len(raw) > actual_response_limit:
             raise ServiceError("GitHub API response exceeded the fail-closed size limit")
+        if budget is not None and not prebudgeted:
+            budget.consume_response_bytes(len(raw))
+        if _url_origin(final_url) != self._origin:
+            raise ServiceError("GitHub API response origin did not match the configured origin")
         if status < 200 or status >= 300:
             raise ApiError(status)
         try:
-            return json.loads(raw)
+            document = json.loads(raw)
         except (UnicodeDecodeError, json.JSONDecodeError) as error:
             raise ServiceError("GitHub API returned invalid JSON") from error
+        if budget is not None and not prebudgeted:
+            budget.check_deadline()
+        return document
 
     def request_json(
         self,
@@ -292,19 +442,32 @@ class GitHubApi:
         *,
         token: str,
         body: Mapping[str, object] | None = None,
+        budget: GitHubWorkBudget | None = None,
+        prebudgeted: bool = False,
+        response_limit: int | None = None,
     ) -> dict[str, object]:
-        document = self.request_value(method, path, token=token, body=body)
+        document = self.request_value(
+            method,
+            path,
+            token=token,
+            body=body,
+            budget=budget,
+            prebudgeted=prebudgeted,
+            response_limit=response_limit,
+        )
         if not isinstance(document, dict):
             raise ServiceError("GitHub API returned a non-object JSON response")
         return document
 
-    def request_list(self, path: str, *, token: str) -> list[object]:
-        document = self.request_value("GET", path, token=token)
+    def request_list(
+        self, path: str, *, token: str, budget: GitHubWorkBudget
+    ) -> list[object]:
+        document = self.request_value("GET", path, token=token, budget=budget)
         if not isinstance(document, list):
             raise ServiceError("GitHub API returned a non-array JSON response")
         return document
 
-    def installation_token(self, installation_id: int) -> str:
+    def installation_token(self, installation_id: int, budget: GitHubWorkBudget) -> str:
         if installation_id <= 0:
             raise ServiceError("installation ID must be positive")
         jwt = create_app_jwt(self.config.app_id, self.config.private_key_pem)
@@ -312,6 +475,7 @@ class GitHubApi:
             "POST",
             f"/app/installations/{installation_id}/access_tokens",
             token=jwt,
+            budget=budget,
             body={
                 "repositories": ["ambush"],
                 "permissions": {
@@ -331,14 +495,25 @@ class GitHubApi:
 class GitHubSnapshot:
     """Immutable Git tree/blob snapshot backed by GitHub's Git database API."""
 
-    def __init__(self, api: GitHubApi, token: str, revision: str, label: str) -> None:
+    def __init__(
+        self,
+        api: GitHubApi,
+        token: str,
+        revision: str,
+        label: str,
+        budget: GitHubWorkBudget,
+    ) -> None:
         self.api = api
         self.token = token
+        self.budget = budget
         self.revision = _require_sha(revision, f"{label} revision")
         self.label = label
         encoded_repo = "/".join(urllib.parse.quote(part, safe="") for part in REPOSITORY.split("/"))
         commit = api.request_json(
-            "GET", f"/repos/{encoded_repo}/git/commits/{self.revision}", token=token
+            "GET",
+            f"/repos/{encoded_repo}/git/commits/{self.revision}",
+            token=token,
+            budget=budget,
         )
         if commit.get("sha") != self.revision:
             raise VerificationError(f"{label}: GitHub commit response is not bound to requested SHA")
@@ -361,6 +536,7 @@ class GitHubSnapshot:
             "GET",
             f"/repos/{encoded_repo}/git/trees/{tree_sha}?recursive=1",
             token=token,
+            budget=budget,
         )
         if response.get("sha") != tree_sha:
             raise VerificationError(f"{label}: GitHub tree response is not bound to requested SHA")
@@ -369,6 +545,7 @@ class GitHubSnapshot:
         raw_entries = response.get("tree")
         if not isinstance(raw_entries, list):
             raise VerificationError(f"{label}: GitHub tree response omitted tree array")
+        budget.consume_tree_entries(len(raw_entries))
         entries: dict[str, TreeEntry] = {}
         for index, raw in enumerate(raw_entries):
             if not isinstance(raw, dict):
@@ -405,7 +582,10 @@ class GitHubSnapshot:
             return self._blobs[object_id]
         encoded_repo = "/".join(urllib.parse.quote(part, safe="") for part in REPOSITORY.split("/"))
         response = self.api.request_json(
-            "GET", f"/repos/{encoded_repo}/git/blobs/{object_id}", token=self.token
+            "GET",
+            f"/repos/{encoded_repo}/git/blobs/{object_id}",
+            token=self.token,
+            budget=self.budget,
         )
         if response.get("sha") != object_id:
             raise VerificationError(f"{self.label}: blob response is not bound to requested SHA")
@@ -424,6 +604,7 @@ class GitHubSnapshot:
             raise VerificationError(
                 f"{self.label}: blob {object_id} size mismatch: API={size} decoded={len(decoded)}"
             )
+        self.budget.consume_blob(len(decoded))
         self._blobs[object_id] = decoded
         return decoded
 
@@ -501,16 +682,38 @@ class PullRequestIdentity:
 class WebhookApplication:
     def __init__(self, config: Config, api: GitHubApi | None = None) -> None:
         self.config = config
+        self.ready = False
+        _decode_private_key(config.private_key_pem)
+        startup_jwt = create_app_jwt(config.app_id, config.private_key_pem)
+        if len(startup_jwt.split(".")) != 3:
+            raise ServiceError("GitHub App private key did not produce a valid JWT shape")
         self.api = api or GitHubApi(config)
         self.policy: Policy = load_policy(config.policy_path)
         self.transitions = load_transitions(config.transitions_path)
         if self.policy.repository != REPOSITORY or self.policy.repository_id != REPOSITORY_ID:
             raise ServiceError("trusted policy is not bound to the hard-coded Ambush repository identity")
+        try:
+            self.generation_digest = generation_digest(
+                policy_path=config.policy_path,
+                transitions_path=config.transitions_path,
+            )
+        except GenerationError as error:
+            raise ServiceError(str(error)) from error
+        self.check_name = f"{CHECK_NAME_PREFIX} / g-{self.generation_digest}"
+        app_identity = self.api.request_json(
+            "GET",
+            "/app",
+            token=startup_jwt,
+            budget=GitHubWorkBudget.start(),
+        )
+        if app_identity.get("id") != config.app_id:
+            raise ServiceError("GitHub App identity did not match GITHUB_APP_ID")
+        self.ready = True
 
     def _check_runs_path(self, head_sha: str, page: int) -> str:
         query = urllib.parse.urlencode(
             {
-                "check_name": CHECK_NAME,
+                "check_name": self.check_name,
                 "filter": "all",
                 "per_page": "100",
                 "page": str(page),
@@ -519,7 +722,11 @@ class WebhookApplication:
         return f"/repos/backbay-labs/ambush/commits/{head_sha}/check-runs?{query}"
 
     def _list_checks(
-        self, token: str, head_sha: str, external_id: str
+        self,
+        token: str,
+        head_sha: str,
+        external_id: str,
+        budget: GitHubWorkBudget,
     ) -> list[dict[str, object]]:
         all_checks: list[dict[str, object]] = []
         total: int | None = None
@@ -529,7 +736,10 @@ class WebhookApplication:
             if page > MAX_API_PAGES:
                 raise ServiceError("GitHub check-runs pagination exceeded the safety limit")
             response = self.api.request_json(
-                "GET", self._check_runs_path(head_sha, page), token=token
+                "GET",
+                self._check_runs_path(head_sha, page),
+                token=token,
+                budget=budget,
             )
             page_total = response.get("total_count")
             checks = response.get("check_runs")
@@ -572,7 +782,7 @@ class WebhookApplication:
                 raise ServiceError("GitHub check-runs response contains a non-object")
             app = check.get("app")
             if (
-                check.get("name") == CHECK_NAME
+                check.get("name") == self.check_name
                 and check.get("external_id") == external_id
                 and isinstance(app, dict)
                 and app.get("id") == self.config.app_id
@@ -582,7 +792,7 @@ class WebhookApplication:
 
     def _success_body(self, summary: str, *, head_sha: str | None = None, external_id: str | None = None) -> dict[str, object]:
         body: dict[str, object] = {
-            "name": CHECK_NAME,
+            "name": self.check_name,
             "status": "completed",
             "conclusion": "success",
             "completed_at": _utc_now(),
@@ -598,36 +808,73 @@ class WebhookApplication:
         return body
 
     def _publish_success(
-        self, token: str, head_sha: str, external_id: str, summary: str
+        self,
+        token: str,
+        head_sha: str,
+        external_id: str,
+        summary: str,
+        budget: GitHubWorkBudget,
+        transition_expires_at: dt.datetime | None,
     ) -> None:
-        matches = self._list_checks(token, head_sha, external_id)
+        matches = self._list_checks(token, head_sha, external_id, budget)
         if not matches:
+            budget.reserve_check_writes(1)
+            self._require_transition_write_window(transition_expires_at, budget)
             response = self.api.request_json(
                 "POST",
                 "/repos/backbay-labs/ambush/check-runs",
                 token=token,
                 body=self._success_body(summary, head_sha=head_sha, external_id=external_id),
+                budget=budget,
+                prebudgeted=True,
+                response_limit=MAX_CHECK_WRITE_RESPONSE_BYTES,
             )
             created = response.get("id")
             if not isinstance(created, int) or isinstance(created, bool) or created <= 0:
                 raise ServiceError("GitHub create-check response omitted a positive ID")
-            matches = self._list_checks(token, head_sha, external_id)
-            if not matches:
-                raise ServiceError("created check did not appear in the complete check inventory")
-        for check in matches:
-            if check.get("status") == "completed" and check.get("conclusion") == "success":
-                continue
+            return
+        pending = [
+            check
+            for check in matches
+            if check.get("status") != "completed" or check.get("conclusion") != "success"
+        ]
+        budget.reserve_check_writes(len(pending))
+        for check in pending:
+            self._require_transition_write_window(transition_expires_at, budget)
             check_id = _positive_int(check.get("id"), "check_run.id")
             self.api.request_json(
                 "PATCH",
                 f"/repos/backbay-labs/ambush/check-runs/{check_id}",
                 token=token,
                 body=self._success_body(summary),
+                budget=budget,
+                prebudgeted=True,
+                response_limit=MAX_CHECK_WRITE_RESPONSE_BYTES,
             )
 
-    def _pull_request(self, token: str, number: int) -> PullRequestIdentity:
+    def _require_transition_write_window(
+        self,
+        transition_expires_at: dt.datetime | None,
+        budget: GitHubWorkBudget,
+    ) -> None:
+        if transition_expires_at is None:
+            return
+        now = dt.datetime.now(dt.timezone.utc)
+        remaining_ttl = (transition_expires_at - now).total_seconds()
+        bounded_write_seconds = budget.timeout(MIN_TRANSITION_WRITE_TTL_SECONDS)
+        if remaining_ttl <= bounded_write_seconds:
+            raise VerificationError(
+                "trusted transition lacks enough unexpired TTL to issue the required check"
+            )
+
+    def _pull_request(
+        self, token: str, number: int, budget: GitHubWorkBudget
+    ) -> PullRequestIdentity:
         current = self.api.request_json(
-            "GET", f"/repos/backbay-labs/ambush/pulls/{number}", token=token
+            "GET",
+            f"/repos/backbay-labs/ambush/pulls/{number}",
+            token=token,
+            budget=budget,
         )
         if current.get("state") != "open":
             raise VerificationError("pull request is not open")
@@ -653,14 +900,22 @@ class WebhookApplication:
 
     def _external_id(self, base_sha: str, head_sha: str) -> str:
         return (
-            f"ambush-assurance:v2:{REPOSITORY_ID}:{base_sha}:{head_sha}:"
-            f"{self.policy.policy_digest}"
+            f"ambush-assurance:v3:{REPOSITORY_ID}:{base_sha}:{head_sha}:"
+            f"{self.generation_digest}"
         )
 
-    def _verify_context(self, token: str, pull_request: PullRequestIdentity):
-        base_snapshot = GitHubSnapshot(self.api, token, pull_request.base_sha, "base")
-        head_snapshot = GitHubSnapshot(self.api, token, pull_request.head_sha, "candidate")
-        merge_snapshot = GitHubSnapshot(self.api, token, pull_request.merge_sha, "test merge")
+    def _verify_context(
+        self, token: str, pull_request: PullRequestIdentity, budget: GitHubWorkBudget
+    ):
+        base_snapshot = GitHubSnapshot(
+            self.api, token, pull_request.base_sha, "base", budget
+        )
+        head_snapshot = GitHubSnapshot(
+            self.api, token, pull_request.head_sha, "candidate", budget
+        )
+        merge_snapshot = GitHubSnapshot(
+            self.api, token, pull_request.merge_sha, "test merge", budget
+        )
         if merge_snapshot.parents != (pull_request.base_sha, pull_request.head_sha):
             raise VerificationError("test merge parents do not exactly bind base then head")
         result = verify_snapshots(
@@ -687,7 +942,14 @@ class WebhookApplication:
                 )
         return result
 
-    def _execution_jobs_succeeded(self, token: str, run_id: int, run_attempt: int) -> None:
+    def _execution_jobs_succeeded(
+        self,
+        token: str,
+        run_id: int,
+        run_attempt: int,
+        merge_sha: str,
+        budget: GitHubWorkBudget,
+    ) -> None:
         jobs: list[dict[str, object]] = []
         total: int | None = None
         page = 1
@@ -700,6 +962,7 @@ class WebhookApplication:
                 f"/repos/backbay-labs/ambush/actions/runs/{run_id}/attempts/"
                 f"{run_attempt}/jobs?{query}",
                 token=token,
+                budget=budget,
             )
             page_jobs = response.get("jobs")
             page_total = response.get("total_count")
@@ -727,8 +990,14 @@ class WebhookApplication:
         if total is None or len(jobs) != total:
             raise VerificationError("workflow-run job inventory did not match total_count")
         required = (
-            (self.policy.execution.mapping_job_name, "mapping"),
-            (self.policy.execution.negative_job_name, "negative-registry"),
+            (
+                f"{self.policy.execution.mapping_job_name} ({merge_sha})",
+                "mapping",
+            ),
+            (
+                f"{self.policy.execution.negative_job_name} ({merge_sha})",
+                "negative-registry",
+            ),
         )
         for name, label in required:
             matches = [job for job in jobs if isinstance(job, dict) and job.get("name") == name]
@@ -746,9 +1015,8 @@ class WebhookApplication:
         self,
         token: str,
         run: dict[str, object],
-        base_sha: str,
         head_sha: str,
-        merge_sha: str,
+        budget: GitHubWorkBudget,
     ) -> list[PullRequestIdentity]:
         head_repository = _object(run.get("head_repository"), "workflow run head_repository")
         head_owner = _object(
@@ -774,7 +1042,9 @@ class WebhookApplication:
                 }
             )
             candidates = self.api.request_list(
-                f"/repos/backbay-labs/ambush/pulls?{query}", token=token
+                f"/repos/backbay-labs/ambush/pulls?{query}",
+                token=token,
+                budget=budget,
             )
             if len(candidates) > 100:
                 raise ServiceError("GitHub pull request page exceeded requested size")
@@ -786,11 +1056,9 @@ class WebhookApplication:
             page += 1
         matches: list[PullRequestIdentity] = []
         for number in sorted(numbers):
-            pull_request = self._pull_request(token, number)
+            pull_request = self._pull_request(token, number, budget)
             if (
-                pull_request.base_sha == base_sha
-                and pull_request.head_sha == head_sha
-                and pull_request.merge_sha == merge_sha
+                pull_request.head_sha == head_sha
                 and pull_request.head_repository_id == head_repository_id
                 and pull_request.head_owner == owner
                 and pull_request.head_ref == branch
@@ -798,8 +1066,13 @@ class WebhookApplication:
                 matches.append(pull_request)
         if not matches:
             raise VerificationError(
-                "no live open pull request binds the exact run base, head, and test merge"
+                "no live open pull request binds the exact run head repository, ref, and SHA"
             )
+        contexts = {
+            (match.base_sha, match.head_sha, match.merge_sha) for match in matches
+        }
+        if len(contexts) != 1:
+            raise VerificationError("live pull requests expose ambiguous base/head/merge contexts")
         return matches
 
     def _handle_pull_request(self, root: dict[str, object]) -> tuple[int, dict[str, object]]:
@@ -822,11 +1095,12 @@ class WebhookApplication:
         installation_id = _positive_int(installation.get("id"), "installation.id")
 
         try:
-            token = self.api.installation_token(installation_id)
-            current = self._pull_request(token, number)
+            budget = GitHubWorkBudget.start()
+            token = self.api.installation_token(installation_id, budget)
+            current = self._pull_request(token, number, budget)
             if current.base_sha != base_sha or current.head_sha != head_sha:
                 return 202, {"status": "ignored", "reason": "stale-or-closed"}
-            self._verify_context(token, current)
+            self._verify_context(token, current, budget)
             return 200, {"status": "validated", "head_sha": head_sha}
         except (ServiceError, VerificationError, OSError):
             return 202, {"status": "blocked", "reason": "verification"}
@@ -846,9 +1120,13 @@ class WebhookApplication:
         installation_id = _positive_int(installation.get("id"), "installation.id")
 
         try:
-            token = self.api.installation_token(installation_id)
+            budget = GitHubWorkBudget.start()
+            token = self.api.installation_token(installation_id, budget)
             run = self.api.request_json(
-                "GET", f"/repos/backbay-labs/ambush/actions/runs/{run_id}", token=token
+                "GET",
+                f"/repos/backbay-labs/ambush/actions/runs/{run_id}",
+                token=token,
+                budget=budget,
             )
             run_repository = _object(run.get("repository"), "workflow run repository")
             if (
@@ -866,27 +1144,38 @@ class WebhookApplication:
                     raise VerificationError(
                         "workflow_run delivery does not match the exact queried run"
                     )
-            merge_sha = _require_sha(
+            head_sha = _require_sha(
                 _string(run.get("head_sha"), "workflow run head_sha"),
-                "workflow run test merge SHA",
+                "workflow run PR head SHA",
             )
-            merge_snapshot = GitHubSnapshot(self.api, token, merge_sha, "workflow test merge")
-            if len(merge_snapshot.parents) != 2:
-                raise VerificationError("workflow test merge must have exactly two parents")
-            base_sha, head_sha = merge_snapshot.parents
             pull_requests = self._resolve_live_pull_requests(
-                token, run, base_sha, head_sha, merge_sha
+                token, run, head_sha, budget
             )
-            self._execution_jobs_succeeded(token, run_id, run_attempt)
-            result = self._verify_context(token, pull_requests[0])
+            pull_request = pull_requests[0]
+            result = self._verify_context(token, pull_request, budget)
+            self._execution_jobs_succeeded(
+                token,
+                run_id,
+                run_attempt,
+                pull_request.merge_sha,
+                budget,
+            )
             summary = (
                 "Exact pinned pull_request workflow and both distinct required jobs succeeded. "
                 f"Static proof revalidated {len(result.candidate.invariants)} invariants and "
                 f"{len(result.candidate.omissions)} omissions on the exact head; the test merge "
-                "bound the exact base/head and protected execution artifacts."
+                "bound the exact base/head and protected execution artifacts. "
+                f"run_id={run_id} attempt={run_attempt} merge_sha={pull_request.merge_sha} "
+                f"transition={result.transition_id or 'none'} "
+                f"generation={self.generation_digest}"
             )
             self._publish_success(
-                token, head_sha, self._external_id(base_sha, head_sha), summary
+                token,
+                head_sha,
+                self._external_id(pull_request.base_sha, head_sha),
+                summary,
+                budget,
+                result.transition_expires_at,
             )
             return 200, {"status": "completed", "conclusion": "success", "head_sha": head_sha}
         except (ServiceError, VerificationError, OSError):
@@ -924,8 +1213,102 @@ class WebhookApplication:
             return 400, {"error": str(error)}
 
 
+class BoundedThreadingHTTPServer(ThreadingHTTPServer):
+    """Threaded HTTP server with a hard admission cap and short queue."""
+
+    daemon_threads = True
+    request_queue_size = CONNECTION_QUEUE_SIZE
+
+    def __init__(
+        self,
+        server_address: tuple[str, int],
+        handler_class: type[BaseHTTPRequestHandler],
+        *,
+        max_workers: int = MAX_CONCURRENT_REQUESTS,
+    ) -> None:
+        if max_workers <= 0:
+            raise ValueError("max_workers must be positive")
+        self._worker_slots = threading.BoundedSemaphore(max_workers)
+        self._worker_lock = threading.Lock()
+        self.active_workers = 0
+        self.peak_active_workers = 0
+        self.worker_errors = 0
+        super().__init__(server_address, handler_class)
+
+    def process_request(self, request: socket.socket, client_address: tuple[str, int]) -> None:
+        if not self._worker_slots.acquire(blocking=False):
+            try:
+                request.settimeout(WRITE_TIMEOUT_SECONDS)
+                request.sendall(
+                    b"HTTP/1.1 503 Service Unavailable\r\n"
+                    b"Content-Length: 0\r\nConnection: close\r\n\r\n"
+                )
+            except OSError:
+                pass
+            self.shutdown_request(request)
+            return
+        with self._worker_lock:
+            self.active_workers += 1
+            self.peak_active_workers = max(self.peak_active_workers, self.active_workers)
+        try:
+            super().process_request(request, client_address)
+        except BaseException:
+            with self._worker_lock:
+                self.active_workers -= 1
+            self._worker_slots.release()
+            raise
+
+    def process_request_thread(
+        self, request: socket.socket, client_address: tuple[str, int]
+    ) -> None:
+        try:
+            super().process_request_thread(request, client_address)
+        finally:
+            with self._worker_lock:
+                self.active_workers -= 1
+            self._worker_slots.release()
+
+    def handle_error(self, request: socket.socket, client_address: tuple[str, int]) -> None:
+        with self._worker_lock:
+            self.worker_errors += 1
+        super().handle_error(request, client_address)
+
+
 class _Handler(BaseHTTPRequestHandler):
     server_version = "AmbushAssurance/1"
+
+    def setup(self) -> None:
+        self._deadline_timer: threading.Timer | None = None
+        self.request.settimeout(HEADER_TIMEOUT_SECONDS)
+        super().setup()
+
+    def _expire_connection(self) -> None:
+        try:
+            self.connection.shutdown(socket.SHUT_RDWR)
+        except OSError:
+            pass
+
+    def _cancel_deadline(self) -> None:
+        timer = self._deadline_timer
+        self._deadline_timer = None
+        if timer is not None:
+            timer.cancel()
+
+    def _arm_deadline(self, seconds: float) -> None:
+        self._cancel_deadline()
+        timer = threading.Timer(seconds, self._expire_connection)
+        timer.daemon = True
+        self._deadline_timer = timer
+        timer.start()
+
+    def handle_one_request(self) -> None:
+        self._arm_deadline(HEADER_TIMEOUT_SECONDS)
+        try:
+            super().handle_one_request()
+        except (OSError, TimeoutError):
+            self.close_connection = True
+        finally:
+            self._cancel_deadline()
 
     @property
     def application(self) -> WebhookApplication:
@@ -933,20 +1316,35 @@ class _Handler(BaseHTTPRequestHandler):
 
     def _send(self, status: int, document: Mapping[str, object]) -> None:
         encoded = json.dumps(document, separators=(",", ":"), sort_keys=True).encode("utf-8")
-        self.send_response(status)
-        self.send_header("Content-Type", "application/json")
-        self.send_header("Content-Length", str(len(encoded)))
-        self.send_header("Cache-Control", "no-store")
-        self.end_headers()
-        self.wfile.write(encoded)
+        self._arm_deadline(WRITE_TIMEOUT_SECONDS)
+        self.connection.settimeout(WRITE_TIMEOUT_SECONDS)
+        try:
+            self.send_response(status)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(encoded)))
+            self.send_header("Cache-Control", "no-store")
+            self.send_header("Connection", "close")
+            self.end_headers()
+            self.wfile.write(encoded)
+            self.wfile.flush()
+        except (BrokenPipeError, ConnectionResetError, OSError, TimeoutError):
+            self.close_connection = True
+        finally:
+            self._cancel_deadline()
 
     def do_GET(self) -> None:  # noqa: N802
+        self._cancel_deadline()
         if self.path == "/healthz":
             self._send(200, {"status": "ok"})
+        elif self.path == "/readyz" and getattr(self.application, "ready", False) is True:
+            self._send(200, {"status": "ready"})
+        elif self.path == "/readyz":
+            self._send(503, {"status": "not-ready"})
         else:
             self._send(404, {"error": "not found"})
 
     def do_POST(self) -> None:  # noqa: N802
+        self._cancel_deadline()
         if self.path != "/webhook":
             self._send(404, {"error": "not found"})
             return
@@ -961,7 +1359,15 @@ class _Handler(BaseHTTPRequestHandler):
         if length < 0 or length > MAX_WEBHOOK_BYTES:
             self._send(413, {"error": "webhook payload too large"})
             return
-        body = self.rfile.read(length)
+        self._arm_deadline(BODY_TIMEOUT_SECONDS)
+        self.connection.settimeout(BODY_TIMEOUT_SECONDS)
+        try:
+            body = self.rfile.read(length)
+        except (OSError, TimeoutError):
+            self.close_connection = True
+            return
+        finally:
+            self._cancel_deadline()
         if len(body) != length:
             self._send(400, {"error": "truncated request body"})
             return
@@ -983,7 +1389,7 @@ def main() -> int:
     except (OSError, ServiceError, VerificationError) as error:
         print(f"ambush assurance service configuration failed: {error}", file=sys.stderr)
         return 2
-    server = ThreadingHTTPServer(("0.0.0.0", config.port), _Handler)
+    server = BoundedThreadingHTTPServer(("0.0.0.0", config.port), _Handler)
     server.application = application  # type: ignore[attr-defined]
     print(f"ambush assurance service listening on port {config.port}", file=sys.stderr)
     try:
