@@ -74,8 +74,11 @@ PEM/DER parser and RS256 GitHub App JWT signer. It:
   not accepted because they cannot issue the proof and would spend installation
   API quota without changing enforcement;
 - validates the RSA key and signs a JWT during startup, then uses the hardened
-  API client to require `GET /app` to return the configured App ID before
-  reporting ready;
+  API client to require `GET /app` to return the configured App ID and
+  `GET /repos/backbay-labs/ambush/installation` to return that App's exact,
+  unsuspended repository installation before reporting ready. The installation
+  ID is pinned from this authenticated lookup, never trusted on first use from
+  a signed delivery;
 - disables environment proxies, rejects redirects, pins the final response
   origin, bounds response bodies, and permits plaintext API traffic only to an
   explicitly enabled literal loopback test host;
@@ -124,13 +127,22 @@ PEM/DER parser and RS256 GitHub App JWT signer. It:
   threefold headroom without the previous 512-call exhaustion surface;
 - requires valid `core` rate-limit resource/limit/remaining/reset headers on
   every GitHub response. Only installation-token responses update the pinned
-  installation's conservative counter; App-JWT startup and token-mint buckets
-  cannot poison it. Token fingerprints are reference-counted only while an
-  event uses them and are removed in `finally`. Requests stop before the
-  installation's authoritative remaining count crosses the 1,000-request
-  reserve;
+  installation's conservative primary counter; App-JWT startup cannot poison
+  it. Token mint is nevertheless explicitly scoped to the already authenticated
+  repository installation, so a `403` or `429` opens the correct secondary
+  circuit before another call. `Retry-After` is authoritative; a primary-zero
+  response uses `X-RateLimit-Reset`; otherwise GitHub's documented one-minute
+  minimum applies. Unscoped App-JWT throttles open a process-global circuit.
+  Token fingerprints are reference-counted only while an event uses them and
+  are removed in `finally`. Requests stop before the installation's
+  authoritative remaining count crosses the 1,000-request reserve;
 - exposes unauthenticated liveness at `GET /healthz` and authenticated-startup
-  readiness state at `GET /readyz`, without reading candidate data.
+  readiness state at `GET /readyz`, without reading candidate data. Transient
+  startup API or rate failures leave liveness available and readiness false;
+  one bounded background probe per minute retries through the same rate circuit.
+  A signed installation mismatch immediately revokes readiness and starts the
+  same authenticated repository-installation revalidation; the delivery ID is
+  never trusted as the replacement binding;
 
 The service is stateless and remote-monotone. Event order, delivery IDs, and
 restarts cannot demote a success because invalid workflow events never write.
@@ -138,7 +150,9 @@ Concurrent successful deliveries may
 create duplicate checks, but every such check is an identical success and a
 valid redelivery converges all exact App-owned duplicates.
 
-The production envelope separates 16 cheap I/O workers from exactly two
+The production envelope is intentionally a singleton. `railway.toml` pins
+exactly one `us-east4-eqdc4a` replica and zero old/new deployment overlap;
+horizontal scaling is outside the reviewed quota model. It separates 16 cheap I/O workers from exactly two
 expensive verification workers and 16 queued verifications. Each GitHub
 response is capped at 8 MiB; one verification is capped at 24 MiB of aggregate
 API responses, 25,000 tree entries across all snapshots, 512 decoded blobs, and
@@ -153,7 +167,14 @@ and queue envelope.
 
 GitHub App installation rate limits have a documented minimum of 5,000 requests
 per hour. The 1,000-request reserve is one fifth of that minimum and is enforced
-from GitHub's response headers rather than only process-local event counts. See
+from GitHub's response headers rather than only process-local event counts.
+Primary/secondary circuit state is process-local, so a genuine process crash
+and Railway `ON_FAILURE` restart can make one new authenticated readiness probe.
+API throttling itself does not terminate the process: a repeated `403`/`429`
+reinstates backoff, leaves `/readyz` false, and cannot write a check. The pinned
+single replica and zero deployment overlap prevent independent live counters;
+after every deployment, operators must verify the effective Railway scale
+still matches the source-controlled configuration. See
 [GitHub REST rate limits](https://docs.github.com/en/rest/using-the-rest-api/rate-limits-for-the-rest-api?apiVersion=2022-11).
 
 GitHub expects a 2xx webhook response within roughly 10 seconds and does not
@@ -174,7 +195,11 @@ Docker image copies the deployment files it hashes and executes
 input fails the image build and local rendering matches deployed derivation.
 `Dockerfile` pins the multi-architecture
 Python image index digest, runs as UID/GID 65534, and installs no packages.
-`railway.toml` declares the health check and restart policy.
+`railway.toml` declares `/readyz` as the deployment health check with a
+180-second timeout, single-region/single-replica scale, zero overlap, and
+bounded on-failure restart policy. `/healthz` is liveness, not deployment
+readiness. Railway config-as-code
+overrides dashboard deployment values for that release.
 
 Runtime variables are `GITHUB_APP_ID`, `GITHUB_WEBHOOK_SECRET`, and
 `GITHUB_APP_PRIVATE_KEY`; Railway supplies `PORT`. The private key may contain

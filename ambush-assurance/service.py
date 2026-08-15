@@ -55,6 +55,9 @@ MIN_GITHUB_RATE_LIMIT_RESERVE = 1_000
 MIN_GITHUB_INSTALLATION_RATE_LIMIT = 5_000
 RATE_LIMIT_UNKNOWN_BLOCK_SECONDS = 3_600
 MAX_RATE_LIMIT_RESET_FUTURE_SECONDS = 7_200
+SECONDARY_RATE_LIMIT_MINIMUM_BACKOFF_SECONDS = 60
+RATE_LIMIT_INDEFINITE_BLOCK_UNTIL = (1 << 63) - 1
+READINESS_RETRY_INTERVAL_SECONDS = 60.0
 MAX_GITHUB_RESPONSE_BYTES = 24 * 1024 * 1024
 MAX_GITHUB_TREE_ENTRIES = 25_000
 MAX_GITHUB_BLOBS = 512
@@ -73,6 +76,7 @@ HEADER_TIMEOUT_SECONDS = 1.0
 BODY_TIMEOUT_SECONDS = 2.0
 WRITE_TIMEOUT_SECONDS = 2.0
 HEX_OBJECT_ID = re.compile(r"^[0-9a-f]{40}$")
+_GITHUB_TRANSPORT_LOCK = threading.Lock()
 
 
 class ServiceError(RuntimeError):
@@ -83,6 +87,10 @@ class ApiError(ServiceError):
     def __init__(self, status: int) -> None:
         super().__init__(f"GitHub API request failed closed with HTTP {status}")
         self.status = status
+
+
+class ReadinessIdentityError(ServiceError):
+    """A remote identity response conflicts with the sealed configuration."""
 
 
 class _RejectRedirects(urllib.request.HTTPRedirectHandler):
@@ -373,9 +381,14 @@ class GitHubApi:
             urllib.request.ProxyHandler({}),
             _RejectRedirects(),
         )
+        # GitHub's authoritative response headers close both the primary-reserve
+        # and secondary-limit race for the next request. Keep that observation in
+        # the same serialized transport critical section as its preflight.
+        self._transport_lock = _GITHUB_TRANSPORT_LOCK
         self._rate_lock = threading.Lock()
         self._installation_tokens: dict[bytes, tuple[int, int]] = {}
         self._installation_rates: dict[int, dict[str, int | None]] = {}
+        self._global_blocked_until = 0
 
     @staticmethod
     def _token_fingerprint(token: str) -> bytes:
@@ -415,11 +428,32 @@ class GitHubApi:
                 # headers can only lower the process view, never raise it within a window.
                 state["remaining"] = int(remaining) - 1
 
-    def _before_request(self, token: str) -> int | None:
-        installation_id = self._installation_scope(token)
-        if installation_id is not None:
-            self.assert_installation_rate_capacity(installation_id)
-        return installation_id
+    def _assert_global_rate_capacity(self) -> None:
+        now = int(time.time())
+        with self._rate_lock:
+            if self._global_blocked_until and now < self._global_blocked_until:
+                raise ServiceError("GitHub API global rate-limit circuit is open")
+            if self._global_blocked_until and now >= self._global_blocked_until:
+                self._global_blocked_until = 0
+
+    def _before_request(
+        self, token: str, secondary_installation_id: int | None = None
+    ) -> tuple[int | None, int | None]:
+        self._assert_global_rate_capacity()
+        token_installation_id = self._installation_scope(token)
+        if (
+            token_installation_id is not None
+            and secondary_installation_id is not None
+            and token_installation_id != secondary_installation_id
+        ):
+            raise ServiceError("GitHub API rate scope crossed installation identity")
+        capacity_installation_id = token_installation_id or secondary_installation_id
+        if capacity_installation_id is not None:
+            self.assert_installation_rate_capacity(capacity_installation_id)
+        # Only an authenticated installation token owns the primary core bucket.
+        # App-JWT token minting may still open an installation-scoped secondary
+        # circuit, but its primary headers must not poison installation capacity.
+        return token_installation_id, capacity_installation_id
 
     def _block_rate_requests(self, installation_id: int, until: int) -> None:
         with self._rate_lock:
@@ -428,6 +462,49 @@ class GitHubApi:
                 {"remaining": None, "reset": 0, "blocked_until": 0},
             )
             state["blocked_until"] = max(int(state["blocked_until"] or 0), until)
+
+    def _block_secondary_rate_requests(
+        self, installation_id: int | None, until: int
+    ) -> None:
+        if installation_id is not None:
+            self._block_rate_requests(installation_id, until)
+            return
+        with self._rate_lock:
+            self._global_blocked_until = max(self._global_blocked_until, until)
+
+    def _observe_secondary_rate_limit(
+        self,
+        status: int,
+        headers: Mapping[str, str],
+        installation_id: int | None,
+    ) -> None:
+        if status not in {403, 429}:
+            return
+        now = int(time.time())
+        retry_after_raw = headers.get("Retry-After")
+        if retry_after_raw is not None:
+            retry_after = str(retry_after_raw)
+            if re.fullmatch(r"[0-9]{1,10}", retry_after) is None:
+                until = RATE_LIMIT_INDEFINITE_BLOCK_UNTIL
+            else:
+                until = now + max(1, int(retry_after))
+        elif headers.get("X-RateLimit-Remaining") == "0":
+            reset_raw = headers.get("X-RateLimit-Reset")
+            if (
+                reset_raw is None
+                or re.fullmatch(r"[0-9]+", str(reset_raw)) is None
+            ):
+                until = RATE_LIMIT_INDEFINITE_BLOCK_UNTIL
+            else:
+                reset = int(str(reset_raw))
+                until = (
+                    max(now + 1, reset)
+                    if reset <= now + MAX_RATE_LIMIT_RESET_FUTURE_SECONDS
+                    else RATE_LIMIT_INDEFINITE_BLOCK_UNTIL
+                )
+        else:
+            until = now + SECONDARY_RATE_LIMIT_MINIMUM_BACKOFF_SECONDS
+        self._block_secondary_rate_requests(installation_id, until)
 
     def _observe_rate_headers(
         self, headers: Mapping[str, str], installation_id: int | None
@@ -515,6 +592,7 @@ class GitHubApi:
         budget: GitHubWorkBudget | None = None,
         prebudgeted: bool = False,
         response_limit: int | None = None,
+        secondary_installation_id: int | None = None,
     ) -> object:
         if not path.startswith("/") or path.startswith("//"):
             raise ServiceError("GitHub API path must be an absolute origin-relative path")
@@ -528,7 +606,35 @@ class GitHubApi:
             budget.check_deadline()
             if not prebudgeted:
                 budget.consume_api_call()
-        installation_scope = self._before_request(token)
+        with self._transport_lock:
+            if budget is not None:
+                budget.check_deadline()
+            return self._request_value_under_transport_lock(
+                method,
+                path,
+                token=token,
+                encoded=encoded,
+                budget=budget,
+                prebudgeted=prebudgeted,
+                actual_response_limit=actual_response_limit,
+                secondary_installation_id=secondary_installation_id,
+            )
+
+    def _request_value_under_transport_lock(
+        self,
+        method: str,
+        path: str,
+        *,
+        token: str,
+        encoded: bytes | None,
+        budget: GitHubWorkBudget | None,
+        prebudgeted: bool,
+        actual_response_limit: int,
+        secondary_installation_id: int | None,
+    ) -> object:
+        primary_scope, secondary_scope = self._before_request(
+            token, secondary_installation_id
+        )
         request_url = self._api_url + path
         if _url_origin(request_url) != self._origin:
             raise ServiceError("GitHub API request escaped the configured origin")
@@ -547,17 +653,23 @@ class GitHubApi:
         try:
             timeout = budget.timeout() if budget is not None else 20
             with self._opener.open(request, timeout=timeout) as response:
-                self._observe_rate_headers(response.headers, installation_scope)
+                self._observe_secondary_rate_limit(
+                    response.status, response.headers, secondary_scope
+                )
+                self._observe_rate_headers(response.headers, primary_scope)
                 raw = response.read(actual_response_limit + 1)
                 status = response.status
                 final_url = response.geturl()
         except urllib.error.HTTPError as error:
+            self._observe_secondary_rate_limit(
+                error.code, error.headers, secondary_scope
+            )
             raw_error = error.read(min(actual_response_limit, 8192) + 1)
             if budget is not None and not prebudgeted:
                 budget.consume_response_bytes(len(raw_error))
             if 300 <= error.code < 400:
                 raise ServiceError("GitHub API redirect was rejected") from error
-            self._observe_rate_headers(error.headers, installation_scope)
+            self._observe_rate_headers(error.headers, primary_scope)
             raise ApiError(error.code) from error
         except (OSError, TimeoutError) as error:
             raise ServiceError(f"GitHub API transport failed: {error}") from error
@@ -587,6 +699,7 @@ class GitHubApi:
         budget: GitHubWorkBudget | None = None,
         prebudgeted: bool = False,
         response_limit: int | None = None,
+        secondary_installation_id: int | None = None,
     ) -> dict[str, object]:
         document = self.request_value(
             method,
@@ -596,6 +709,7 @@ class GitHubApi:
             budget=budget,
             prebudgeted=prebudgeted,
             response_limit=response_limit,
+            secondary_installation_id=secondary_installation_id,
         )
         if not isinstance(document, dict):
             raise ServiceError("GitHub API returned a non-object JSON response")
@@ -612,7 +726,6 @@ class GitHubApi:
     def installation_token(self, installation_id: int, budget: GitHubWorkBudget) -> str:
         if installation_id <= 0:
             raise ServiceError("installation ID must be positive")
-        self.assert_installation_rate_capacity(installation_id)
         jwt = create_app_jwt(self.config.app_id, self.config.private_key_pem)
         response = self.request_json(
             "POST",
@@ -620,7 +733,7 @@ class GitHubApi:
             token=jwt,
             budget=budget,
             body={
-                "repositories": ["ambush"],
+                "repository_ids": [REPOSITORY_ID],
                 "permissions": {
                     "actions": "read",
                     "checks": "write",
@@ -628,6 +741,7 @@ class GitHubApi:
                     "pull_requests": "read",
                 },
             },
+            secondary_installation_id=installation_id,
         )
         token = response.get("token")
         if not isinstance(token, str) or not token:
@@ -875,14 +989,6 @@ class WebhookApplication:
         except GenerationError as error:
             raise ServiceError(str(error)) from error
         self.check_name = f"{CHECK_NAME_PREFIX} / g-{self.generation_digest}"
-        app_identity = self.api.request_json(
-            "GET",
-            "/app",
-            token=startup_jwt,
-            budget=GitHubWorkBudget.start(),
-        )
-        if app_identity.get("id") != config.app_id:
-            raise ServiceError("GitHub App identity did not match GITHUB_APP_ID")
         self._work_queue: queue.Queue[QueuedVerification | object] = queue.Queue(
             maxsize=MAX_QUEUED_VERIFICATIONS
         )
@@ -896,18 +1002,133 @@ class WebhookApplication:
         self._queue_accepting = True
         self._queue_closed = False
         self._verification_threads: list[threading.Thread] = []
-        self._installation_lock = threading.Lock()
+        self._readiness_lock = threading.Lock()
+        self._readiness_stop = threading.Event()
+        self._readiness_thread: threading.Thread | None = None
+        self._readiness_retryable = True
         self._installation_id: int | None = None
-        self.ready = True
+
+    def _probe_remote_identity(self, app_jwt: str) -> None:
+        budget = GitHubWorkBudget.start()
+        app_identity = self.api.request_json(
+            "GET", "/app", token=app_jwt, budget=budget
+        )
+        if app_identity.get("id") != self.config.app_id:
+            raise ReadinessIdentityError(
+                "GitHub App identity did not match GITHUB_APP_ID"
+            )
+        repository_installation = self.api.request_json(
+            "GET",
+            "/repos/backbay-labs/ambush/installation",
+            token=app_jwt,
+            budget=budget,
+        )
+        installation_id = repository_installation.get("id")
+        account = repository_installation.get("account")
+        if (
+            not isinstance(installation_id, int)
+            or isinstance(installation_id, bool)
+            or installation_id <= 0
+            or repository_installation.get("app_id") != self.config.app_id
+            or not isinstance(account, dict)
+            or account.get("login") != "backbay-labs"
+            or account.get("type") != "Organization"
+            or repository_installation.get("suspended_at") is not None
+        ):
+            raise ReadinessIdentityError(
+                "GitHub repository installation did not match Ambush and GITHUB_APP_ID"
+            )
+        with self._readiness_lock:
+            if self._installation_id not in {None, installation_id}:
+                raise ReadinessIdentityError(
+                    "GitHub repository installation changed during one process generation"
+                )
+            self._installation_id = installation_id
+            self.ready = True
+            self._readiness_retryable = False
+
+    def refresh_readiness(self) -> bool:
+        with self._readiness_lock:
+            if self.ready:
+                return True
+            if not self._readiness_retryable:
+                return False
+        try:
+            app_jwt = create_app_jwt(
+                self.config.app_id, self.config.private_key_pem
+            )
+            self._probe_remote_identity(app_jwt)
+        except ReadinessIdentityError as error:
+            with self._readiness_lock:
+                self._readiness_retryable = False
+            print(
+                f"GitHub readiness identity failed closed type={type(error).__name__}",
+                file=sys.stderr,
+            )
+            return False
+        except ServiceError as error:
+            print(
+                f"GitHub readiness retry failed closed type={type(error).__name__}",
+                file=sys.stderr,
+            )
+            return False
+        return True
+
+    def _readiness_worker(self) -> None:
+        current = threading.current_thread()
+        try:
+            while not self._readiness_stop.is_set():
+                if self.refresh_readiness():
+                    return
+                with self._readiness_lock:
+                    if not self._readiness_retryable:
+                        return
+                if self._readiness_stop.wait(READINESS_RETRY_INTERVAL_SECONDS):
+                    return
+        finally:
+            restart_readiness = False
+            with self._readiness_lock:
+                if self._readiness_thread is current:
+                    self._readiness_thread = None
+                    restart_readiness = (
+                        not self.ready
+                        and self._readiness_retryable
+                        and not self._readiness_stop.is_set()
+                    )
+            if restart_readiness:
+                self.start_readiness_worker()
+
+    def start_readiness_worker(self) -> None:
+        with self._readiness_lock:
+            if self.ready or not self._readiness_retryable:
+                return
+            if self._readiness_thread is not None:
+                return
+            self._readiness_thread = threading.Thread(
+                target=self._readiness_worker,
+                name="ambush-assurance-readiness",
+                daemon=True,
+            )
+            self._readiness_thread.start()
 
     def _bind_installation(self, installation_id: int) -> None:
-        with self._installation_lock:
-            if self._installation_id is None:
-                self._installation_id = installation_id
-            elif self._installation_id != installation_id:
-                raise VerificationError(
-                    "signed webhook installation ID differs from the pinned Ambush installation"
-                )
+        restart_readiness = False
+        with self._readiness_lock:
+            if self.ready and self._installation_id != installation_id:
+                # A valid signed delivery can outlive an App reinstall. It is not
+                # authority to trust the new ID, but it is sufficient evidence that
+                # the old ready binding is no longer safe. Re-prove from GitHub.
+                self.ready = False
+                self._installation_id = None
+                self._readiness_retryable = True
+                restart_readiness = True
+            bound = self.ready and self._installation_id == installation_id
+        if restart_readiness:
+            self.start_readiness_worker()
+        if not bound:
+            raise VerificationError(
+                "signed webhook installation ID differs from the ready Ambush installation"
+            )
 
     def _start_verification_workers_locked(self) -> None:
         if self._queue_started:
@@ -973,16 +1194,23 @@ class WebhookApplication:
             return True
 
     def close(self, timeout: float = MAX_GITHUB_WORK_SECONDS + 5.0) -> bool:
+        self._readiness_stop.set()
+        readiness_thread = self._readiness_thread
+        if readiness_thread is not None:
+            readiness_thread.join(timeout)
+        readiness_stopped = readiness_thread is None or not readiness_thread.is_alive()
         with self._queue_lock:
             if self._queue_closed:
-                return self._queue_pending == 0 and not any(
-                    worker.is_alive() for worker in self._verification_threads
+                return (
+                    readiness_stopped
+                    and self._queue_pending == 0
+                    and not any(worker.is_alive() for worker in self._verification_threads)
                 )
             self._queue_accepting = False
             started = self._queue_started
         drained = self.wait_for_idle(timeout)
         if not started:
-            return drained
+            return drained and readiness_stopped
         if not drained:
             return False
         for _ in self._verification_threads:
@@ -994,7 +1222,7 @@ class WebhookApplication:
         if stopped:
             with self._queue_lock:
                 self._queue_closed = True
-        return drained and stopped
+        return drained and stopped and readiness_stopped
 
     def _check_runs_path(self, head_sha: str, page: int) -> str:
         query = urllib.parse.urlencode(
@@ -1502,6 +1730,8 @@ class WebhookApplication:
         envelope = self._verified_envelope(headers, body)
         if isinstance(envelope, tuple):
             return envelope  # type: ignore[return-value]
+        if not self.ready:
+            return 503, {"error": "assurance service is not ready; manually redeliver"}
         with self._queue_lock:
             if not self._queue_accepting:
                 return 503, {"error": "verification queue is closed; manually redeliver"}
@@ -1748,6 +1978,7 @@ def main() -> int:
         return 2
     server = BoundedThreadingHTTPServer(("0.0.0.0", config.port), _Handler)
     server.application = application  # type: ignore[attr-defined]
+    application.start_readiness_worker()
     print(f"ambush assurance service listening on port {config.port}", file=sys.stderr)
     try:
         server.serve_forever()

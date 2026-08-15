@@ -104,7 +104,23 @@ These are future authorized steps, not commands executed by this package:
 4. Deploy the exact matching G2 image with `GITHUB_APP_ID`,
    `GITHUB_WEBHOOK_SECRET`, and `GITHUB_APP_PRIVATE_KEY` sealed. Require
    `/healthz` for liveness and `/readyz` for successful local key proof plus a
-   hardened `GET /app` response whose ID equals `GITHUB_APP_ID`.
+   hardened `GET /app` response whose ID equals `GITHUB_APP_ID` and the exact
+   authenticated Ambush repository installation. The reviewed Railway config
+   requires exactly one `us-east4-eqdc4a` replica, zero deployment overlap,
+   and bounded `ON_FAILURE` restart. The Railway deployment health check is `/readyz`
+   with a timeout exceeding one bounded identity-probe/retry interval;
+   `/healthz` remains process liveness only. After deployment, run the status probe with
+   explicit project/environment/service scope:
+
+   ```bash
+   railway service status --json \
+     --project EXACT_PROJECT_ID \
+     --environment EXACT_ENVIRONMENT_ID \
+     --service EXACT_SERVICE_ID
+   ```
+
+   Inspect the deployment's effective config to verify one replica in that
+   region and `overlapSeconds: 0` before accepting readiness.
 5. Run a harmless Ambush PR. Confirm the App has no `pull_request` subscription
    and incomplete/failed runs create no required context, then confirm only the exact successful
    `pull_request` attempt with both dedicated jobs creates
@@ -188,6 +204,17 @@ during deploy; G2-only only after readiness and a real G2 check. An old G1
 success cannot satisfy either intermediate bridge requirements or the final
 G2-only rule. The legacy branch-protection renderer supports the same
 `--prior-generation` bridge if that fallback is already the active mechanism.
+
+The quota circuit has no cross-replica coordinator. Horizontal scaling is
+therefore prohibited by the generation-bound `railway.toml`: exactly one
+`us-east4-eqdc4a` replica and zero deployment overlap are part of the reviewed
+release identity. API throttling does not terminate the process; liveness stays
+up, readiness stays false, and a bounded background identity probe honors the
+same circuit; backoff state is process-local. A genuine crash followed by the
+configured bounded `ON_FAILURE` restart may make one new readiness request, but
+a continued `403`/`429` immediately restores the server-directed backoff and
+cannot issue a required check. Do not scale or override the effective deployment
+without first designing and generation-binding shared quota coordination.
 
 ## Consequences of the minimal active rule
 

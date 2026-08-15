@@ -7,6 +7,7 @@ from pathlib import Path
 import shutil
 import sys
 import tempfile
+import tomllib
 import unittest
 
 
@@ -61,6 +62,29 @@ class AppRulesetTests(unittest.TestCase):
         self.assertEqual(positions, sorted(positions))
         self.assertIn("Never deploy G2 before the bridge rule is active", runbook)
         self.assertIn("PUT /repos/backbay-labs/ambush/rulesets/EXACT_RULESET_ID", runbook)
+
+    def test_deployment_contract_is_one_nonoverlapping_rate_scoped_replica(self) -> None:
+        deployment = tomllib.loads(
+            (PACKAGE_ROOT.parent / "railway.toml").read_text(encoding="utf-8")
+        )["deploy"]
+
+        self.assertEqual(
+            deployment["multiRegionConfig"],
+            {"us-east4-eqdc4a": {"numReplicas": 1}},
+        )
+        self.assertEqual(deployment["overlapSeconds"], 0)
+        self.assertEqual(deployment["healthcheckPath"], "/readyz")
+        self.assertGreaterEqual(deployment["healthcheckTimeout"], 180)
+        self.assertEqual(deployment["restartPolicyType"], "ON_FAILURE")
+        self.assertEqual(deployment["restartPolicyMaxRetries"], 10)
+
+        runbook = (PACKAGE_ROOT / "RULESETS.md").read_text(encoding="utf-8")
+        self.assertIn("exactly one `us-east4-eqdc4a` replica", runbook)
+        self.assertIn("zero deployment overlap", runbook)
+        self.assertIn("API throttling does not terminate the process", runbook)
+        self.assertIn("backoff state is process-local", runbook)
+        self.assertIn("Railway deployment health check is `/readyz`", runbook)
+        self.assertIn("railway service status --json", runbook)
 
     def test_bridge_renderer_is_a_no_gap_state_machine(self) -> None:
         prior_generation = "1" * 64

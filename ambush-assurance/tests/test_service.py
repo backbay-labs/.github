@@ -152,6 +152,18 @@ class FakeGitHubState:
         self.run_head_sha = HEAD_SHA
         self.run_pull_requests: list[dict[str, object]] = []
         self.api_app_id = APP_ID
+        self.app_failures = 0
+        self.app_failure_status = 403
+        self.app_retry_after: str | None = None
+        self.api_installation_id = 99
+        self.api_installation_app_id = APP_ID
+        self.api_installation_account = {
+            "login": "backbay-labs",
+            "type": "Organization",
+        }
+        self.token_mint_failures = 0
+        self.token_mint_failure_status = 403
+        self.token_mint_retry_after: str | None = None
         self.rate_limit_resource: str | None = "core"
         self.rate_limit_limit: int | str | None = 5_000
         self.rate_limit_remaining: int | str | None = 4_999
@@ -208,7 +220,12 @@ class FakeGitHubHandler(BaseHTTPRequestHandler):
         raw = self.rfile.read(length)
         return json.loads(raw) if raw else None
 
-    def _send(self, status: int, document: object) -> None:
+    def _send(
+        self,
+        status: int,
+        document: object,
+        extra_headers: dict[str, str] | None = None,
+    ) -> None:
         raw = json.dumps(document).encode()
         self.send_response(status)
         self.send_header("Content-Type", "application/json")
@@ -221,6 +238,8 @@ class FakeGitHubHandler(BaseHTTPRequestHandler):
             self.send_header("X-RateLimit-Remaining", str(self.state.rate_limit_remaining))
         if self.state.rate_limit_reset is not None:
             self.send_header("X-RateLimit-Reset", str(self.state.rate_limit_reset))
+        for name, value in (extra_headers or {}).items():
+            self.send_header(name, value)
         self.end_headers()
         self.wfile.write(raw)
 
@@ -232,10 +251,49 @@ class FakeGitHubHandler(BaseHTTPRequestHandler):
         if method == "GET" and path == "/app":
             if self.headers.get("Authorization") != "Bearer test.jwt.signature":
                 self._send(401, {"message": "wrong app JWT"})
+            elif self.state.app_failures:
+                self.state.app_failures -= 1
+                headers = (
+                    {"Retry-After": self.state.app_retry_after}
+                    if self.state.app_retry_after is not None
+                    else None
+                )
+                self._send(
+                    self.state.app_failure_status,
+                    {"message": "secondary rate limit"},
+                    headers,
+                )
             else:
                 self._send(200, {"id": self.state.api_app_id, "slug": "fixture-app"})
             return
+        if method == "GET" and path == "/repos/backbay-labs/ambush/installation":
+            if self.headers.get("Authorization") != "Bearer test.jwt.signature":
+                self._send(401, {"message": "wrong app JWT"})
+            else:
+                self._send(
+                    200,
+                    {
+                        "id": self.state.api_installation_id,
+                        "app_id": self.state.api_installation_app_id,
+                        "account": self.state.api_installation_account,
+                        "suspended_at": None,
+                    },
+                )
+            return
         if method == "POST" and path == "/app/installations/99/access_tokens":
+            if self.state.token_mint_failures:
+                self.state.token_mint_failures -= 1
+                headers = (
+                    {"Retry-After": self.state.token_mint_retry_after}
+                    if self.state.token_mint_retry_after is not None
+                    else None
+                )
+                self._send(
+                    self.state.token_mint_failure_status,
+                    {"message": "secondary rate limit"},
+                    headers,
+                )
+                return
             self._send(201, {"token": "installation-token", "expires_at": "2099-01-01T00:00:00Z"})
             return
         if self.headers.get("Authorization") != "Bearer installation-token":
@@ -494,6 +552,7 @@ class ServiceIntegrationTests(unittest.TestCase):
         self.jwt_patch = mock.patch.object(service, "create_app_jwt", return_value="test.jwt.signature")
         self.jwt_mock = self.jwt_patch.start()
         self.application = service.WebhookApplication(self.config)
+        self.assertTrue(self.application.refresh_readiness())
         self.state.requests.clear()
 
     def tearDown(self) -> None:
@@ -634,18 +693,102 @@ class ServiceIntegrationTests(unittest.TestCase):
 
         application = service.WebhookApplication(self.config)
 
-        self.assertTrue(application.ready)
+        self.assertFalse(application.ready)
         self.jwt_mock.assert_called_once_with(APP_ID, TEST_RSA_PRIVATE_KEY)
+
+    def test_application_startup_pins_exact_repository_installation_before_ready(self) -> None:
+        self.state.requests.clear()
+
+        application = service.WebhookApplication(self.config)
+        self.assertFalse(application.ready)
+        self.assertTrue(application.refresh_readiness())
+
+        self.assertTrue(application.ready)
+        self.assertEqual(application._installation_id, 99)
+        self.assertEqual(
+            [(method, urllib.parse.urlparse(path).path) for method, path, _ in self.state.requests],
+            [
+                ("GET", "/app"),
+                ("GET", "/repos/backbay-labs/ambush/installation"),
+            ],
+        )
+
+    def test_application_startup_rejects_repository_installation_for_wrong_app(self) -> None:
+        self.state.api_installation_app_id = APP_ID + 1
+
+        application = service.WebhookApplication(self.config)
+
+        self.assertFalse(application.refresh_readiness())
+        self.assertFalse(application.ready)
+
+    def test_startup_secondary_limit_stays_live_not_ready_and_recovers_after_deadline(self) -> None:
+        self.state.app_failures = 1
+        self.state.app_retry_after = "60"
+        started = int(time.time())
+        self.state.requests.clear()
+
+        application = service.WebhookApplication(self.config)
+        self.assertFalse(application.refresh_readiness())
+        requests_after_limit = list(self.state.requests)
+
+        self.assertFalse(application.ready)
+        self.assertEqual(len(requests_after_limit), 1)
+        self.assertFalse(application.refresh_readiness())
+        self.assertEqual(self.state.requests, requests_after_limit)
+        with mock.patch.object(service.time, "time", return_value=started + 61):
+            self.assertTrue(application.refresh_readiness())
+        self.assertTrue(application.ready)
+        self.assertEqual(application._installation_id, 99)
+
+    def test_healthz_stays_live_and_webhooks_fail_closed_during_readiness_backoff(self) -> None:
+        self.state.app_failures = 1
+        self.state.app_retry_after = "60"
+        self.state.requests.clear()
+        application = service.WebhookApplication(self.config)
+        server = ThreadingHTTPServer(("127.0.0.1", 0), service._Handler)
+        server.application = application  # type: ignore[attr-defined]
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        application.start_readiness_worker()
+        try:
+            deadline = time.monotonic() + 2
+            while not self.state.requests and time.monotonic() < deadline:
+                time.sleep(0.01)
+            self.assertTrue(self.state.requests)
+            with urllib.request.urlopen(
+                f"http://127.0.0.1:{server.server_address[1]}/healthz", timeout=2
+            ) as response:
+                self.assertEqual((response.status, json.load(response)), (200, {"status": "ok"}))
+            with self.assertRaises(urllib.error.HTTPError) as not_ready:
+                urllib.request.urlopen(
+                    f"http://127.0.0.1:{server.server_address[1]}/readyz", timeout=2
+                )
+            self.assertEqual(not_ready.exception.code, 503)
+            body = self.workflow_payload()
+            headers = self.headers(body, **{"x-github-event": "workflow_run"})
+            self.assertEqual(
+                application.enqueue_webhook(headers, body),
+                (503, {"error": "assurance service is not ready; manually redeliver"}),
+            )
+            self.assertEqual(len(self.state.requests), 1)
+        finally:
+            application.close(timeout=2)
+            server.shutdown()
+            server.server_close()
+            thread.join(timeout=2)
 
     def test_application_startup_rejects_a_valid_key_for_the_wrong_app_identity(self) -> None:
         self.state.api_app_id = APP_ID + 1
 
-        with self.assertRaisesRegex(service.ServiceError, "App identity"):
-            service.WebhookApplication(self.config)
+        application = service.WebhookApplication(self.config)
+
+        self.assertFalse(application.refresh_readiness())
+        self.assertFalse(application.ready)
 
     def test_unrelated_app_jwt_rate_bucket_cannot_poison_installation_reserve(self) -> None:
         self.state.rate_limit_remaining = 1
         application = service.WebhookApplication(self.config)
+        self.assertTrue(application.refresh_readiness())
         self.assertTrue(application.ready)
         self.state.requests.clear()
         self.state.rate_limit_remaining = 4_999
@@ -1102,22 +1245,36 @@ class ServiceIntegrationTests(unittest.TestCase):
         self.assertEqual(patched_ids, {501, 502})
 
     def test_concurrent_success_creates_only_identical_successes_and_converges_duplicates(self) -> None:
+        second_application = service.WebhookApplication(self.config)
+        self.assertTrue(second_application.refresh_readiness())
+        # Two independent transport locks model separate historical processes;
+        # within one deployed process every client uses the module-global lock.
+        second_application.api._transport_lock = threading.Lock()
+        self.state.requests.clear()
         self.state.empty_check_get_barrier = threading.Barrier(2)
         self.state.check_post_barrier = threading.Barrier(2)
         results: list[tuple[int, dict[str, object]]] = []
         errors: list[BaseException] = []
+        body = self.workflow_payload()
+        headers = self.headers(body, **{"x-github-event": "workflow_run"})
 
-        def deliver() -> None:
+        def deliver(application: service.WebhookApplication) -> None:
             try:
-                results.append(self.handle_workflow())
+                results.append(application.handle_webhook(headers, body))
             except BaseException as error:  # pragma: no cover - surfaced by assertion
                 errors.append(error)
 
-        threads = [threading.Thread(target=deliver) for _ in range(2)]
-        for thread in threads:
-            thread.start()
-        for thread in threads:
-            thread.join(timeout=10)
+        threads = [
+            threading.Thread(target=deliver, args=(application,))
+            for application in (self.application, second_application)
+        ]
+        try:
+            for thread in threads:
+                thread.start()
+            for thread in threads:
+                thread.join(timeout=10)
+        finally:
+            second_application.close(timeout=5)
 
         self.assertFalse(any(thread.is_alive() for thread in threads))
         self.assertEqual(errors, [])
@@ -1414,6 +1571,7 @@ class ServiceIntegrationTests(unittest.TestCase):
         for remaining, reset, label in cases:
             with self.subTest(label=label):
                 application = service.WebhookApplication(self.config)
+                self.assertTrue(application.refresh_readiness())
                 self.state.requests.clear()
                 self.state.checks.clear()
                 self.state.rate_limit_remaining = remaining
@@ -1446,6 +1604,7 @@ class ServiceIntegrationTests(unittest.TestCase):
         for resource, limit, label in cases:
             with self.subTest(label=label):
                 application = service.WebhookApplication(self.config)
+                self.assertTrue(application.refresh_readiness())
                 self.state.requests.clear()
                 self.state.checks.clear()
                 self.state.rate_limit_resource = resource
@@ -1469,6 +1628,140 @@ class ServiceIntegrationTests(unittest.TestCase):
 
         self.assertEqual((status, response["status"]), (202, "blocked"))
         self.assertEqual(self.state.requests, [])
+
+    def test_old_signed_event_after_reinstall_cannot_tofu_pin_stale_installation(self) -> None:
+        self.state.requests.clear()
+        old_body = self.workflow_payload(installation={"id": 100})
+
+        with mock.patch.object(self.application, "start_readiness_worker") as restart:
+            old_status, old_response = self.handle_workflow(old_body)
+        requests_after_old = list(self.state.requests)
+        self.assertFalse(self.application.ready)
+        self.assertIsNone(self.application._installation_id)
+        restart.assert_called_once_with()
+        self.assertTrue(self.application.refresh_readiness())
+        current_status, current_response = self.handle_workflow()
+
+        self.assertEqual((old_status, old_response["status"]), (202, "blocked"))
+        self.assertEqual(requests_after_old, [])
+        self.assertEqual(self.application._installation_id, 99)
+        self.assertEqual((current_status, current_response["conclusion"]), (200, "success"))
+
+    def test_reinstall_while_live_demotes_readiness_and_rebinds_only_from_github(self) -> None:
+        self.state.api_installation_id = 100
+        new_body = self.workflow_payload(installation={"id": 100})
+
+        with mock.patch.object(self.application, "start_readiness_worker") as restart:
+            status, response = self.handle_workflow(new_body)
+
+        self.assertEqual((status, response["status"]), (202, "blocked"))
+        self.assertFalse(self.application.ready)
+        self.assertIsNone(self.application._installation_id)
+        restart.assert_called_once_with()
+        self.assertTrue(self.application.refresh_readiness())
+        self.assertTrue(self.application.ready)
+        self.assertEqual(self.application._installation_id, 100)
+
+    def test_completed_readiness_worker_can_be_restarted(self) -> None:
+        application = service.WebhookApplication(self.config)
+        calls = 0
+
+        def successful_probe() -> bool:
+            nonlocal calls
+            calls += 1
+            with application._readiness_lock:
+                application.ready = True
+                application._readiness_retryable = False
+            return True
+
+        with mock.patch.object(application, "refresh_readiness", side_effect=successful_probe):
+            application.start_readiness_worker()
+            first = application._readiness_thread
+            self.assertIsNotNone(first)
+            assert first is not None
+            first.join(timeout=2)
+            self.assertIsNone(application._readiness_thread)
+
+            with application._readiness_lock:
+                application.ready = False
+                application._readiness_retryable = True
+            application.start_readiness_worker()
+            second = application._readiness_thread
+            self.assertIsNotNone(second)
+            assert second is not None
+            self.assertIsNot(second, first)
+            second.join(timeout=2)
+
+        self.assertEqual(calls, 2)
+        self.assertIsNone(application._readiness_thread)
+
+    def test_installation_mismatch_during_successful_worker_unwind_restarts_probe(self) -> None:
+        application = service.WebhookApplication(self.config)
+        first_probe_bound = threading.Event()
+        release_first_probe = threading.Event()
+        replacement_probe_completed = threading.Event()
+        calls = 0
+
+        def racing_probe() -> bool:
+            nonlocal calls
+            calls += 1
+            if calls == 1:
+                with application._readiness_lock:
+                    application.ready = True
+                    application._installation_id = 99
+                    application._readiness_retryable = False
+                first_probe_bound.set()
+                release_first_probe.wait(timeout=2)
+                return True
+            with application._readiness_lock:
+                application.ready = True
+                application._installation_id = 100
+                application._readiness_retryable = False
+            replacement_probe_completed.set()
+            return True
+
+        with mock.patch.object(application, "refresh_readiness", side_effect=racing_probe):
+            application.start_readiness_worker()
+            self.assertTrue(first_probe_bound.wait(timeout=2))
+            first = application._readiness_thread
+            with self.assertRaises(service.VerificationError):
+                application._bind_installation(100)
+            self.assertFalse(application.ready)
+            self.assertIs(application._readiness_thread, first)
+            release_first_probe.set()
+            self.assertTrue(replacement_probe_completed.wait(timeout=2))
+            deadline = time.monotonic() + 2
+            while application._readiness_thread is not None and time.monotonic() < deadline:
+                time.sleep(0.005)
+
+        self.assertEqual(calls, 2)
+        self.assertTrue(application.ready)
+        self.assertEqual(application._installation_id, 100)
+        self.assertIsNone(application._readiness_thread)
+
+    def test_secondary_retry_after_on_token_mint_blocks_next_event_without_transmit(self) -> None:
+        self.state.rate_limit_remaining = 4_998
+        self.state.token_mint_failures = 1
+        self.state.token_mint_retry_after = "60"
+        started = int(time.time())
+
+        first = self.handle_workflow()
+        requests_after_first = list(self.state.requests)
+        second = self.handle_workflow()
+
+        mint_path = "/app/installations/99/access_tokens"
+        self.assertEqual((first[0], first[1]["status"]), (202, "blocked"))
+        self.assertEqual((second[0], second[1]["status"]), (202, "blocked"))
+        self.assertEqual(
+            sum(urllib.parse.urlparse(path).path == mint_path for _, path, _ in requests_after_first),
+            1,
+        )
+        self.assertEqual(self.state.requests, requests_after_first)
+        self.assertGreaterEqual(
+            self.application.api._installation_rates[99]["blocked_until"],
+            started + 60,
+        )
+        self.assertEqual(self.app_checks(), [])
 
     def test_valid_github_rate_headers_allow_exact_success(self) -> None:
         self.state.rate_limit_remaining = 4_999
@@ -1766,6 +2059,248 @@ class HealthHandlerTests(unittest.TestCase):
             api._installation_rates[99],
             {"remaining": 4_999, "reset": 1_200, "blocked_until": 0},
         )
+
+    def test_secondary_limit_without_retry_after_uses_documented_minimum_backoff(self) -> None:
+        api = service.GitHubApi(self.api_config())
+        token = "installation-token"
+        api._installation_tokens[api._token_fingerprint(token)] = (99, 1)
+        headers = {
+            "X-RateLimit-Resource": "core",
+            "X-RateLimit-Limit": "5000",
+            "X-RateLimit-Remaining": "4998",
+            "X-RateLimit-Reset": "1200",
+        }
+        error = urllib.error.HTTPError(
+            "https://api.github.invalid/meta",
+            403,
+            "secondary rate limit",
+            headers,
+            io.BytesIO(b'{"message":"secondary rate limit"}'),
+        )
+
+        with mock.patch.object(service.time, "time", return_value=1_000), mock.patch.object(
+            api._opener, "open", side_effect=error
+        ) as open_request:
+            with self.assertRaises(service.ApiError):
+                api.request_json("GET", "/meta", token=token)
+            with self.assertRaisesRegex(service.ServiceError, "circuit"):
+                api.request_json("GET", "/meta", token=token)
+
+        self.assertEqual(open_request.call_count, 1)
+        self.assertEqual(api._installation_rates[99]["blocked_until"], 1_060)
+
+    def test_unscoped_secondary_limit_opens_process_global_backoff(self) -> None:
+        api = service.GitHubApi(self.api_config())
+        headers = {
+            "Retry-After": "45",
+            "X-RateLimit-Resource": "core",
+            "X-RateLimit-Limit": "5000",
+            "X-RateLimit-Remaining": "4998",
+            "X-RateLimit-Reset": "1200",
+        }
+        error = urllib.error.HTTPError(
+            "https://api.github.invalid/app",
+            429,
+            "secondary rate limit",
+            headers,
+            io.BytesIO(b'{"message":"secondary rate limit"}'),
+        )
+
+        with mock.patch.object(service.time, "time", return_value=1_000), mock.patch.object(
+            api._opener, "open", side_effect=error
+        ) as open_request:
+            with self.assertRaises(service.ApiError):
+                api.request_json("GET", "/app", token="app.jwt")
+            with self.assertRaisesRegex(service.ServiceError, "global.*circuit"):
+                api.request_json("GET", "/app", token="new.app.jwt")
+
+        self.assertEqual(open_request.call_count, 1)
+        self.assertEqual(api._global_blocked_until, 1_045)
+
+    def test_primary_zero_secondary_response_uses_authoritative_reset_deadline(self) -> None:
+        api = service.GitHubApi(self.api_config())
+        token = "installation-token"
+        api._installation_tokens[api._token_fingerprint(token)] = (99, 1)
+        headers = {
+            "X-RateLimit-Resource": "core",
+            "X-RateLimit-Limit": "5000",
+            "X-RateLimit-Remaining": "0",
+            "X-RateLimit-Reset": "1100",
+        }
+        error = urllib.error.HTTPError(
+            "https://api.github.invalid/meta",
+            403,
+            "primary rate limit",
+            headers,
+            io.BytesIO(b'{"message":"primary rate limit"}'),
+        )
+
+        with mock.patch.object(service.time, "time", return_value=1_000), mock.patch.object(
+            api._opener, "open", side_effect=error
+        ) as open_request:
+            with self.assertRaises(service.ServiceError):
+                api.request_json("GET", "/meta", token=token)
+            with self.assertRaisesRegex(service.ServiceError, "circuit"):
+                api.request_json("GET", "/meta", token=token)
+
+        self.assertEqual(open_request.call_count, 1)
+        self.assertEqual(api._installation_rates[99]["blocked_until"], 1_100)
+
+    def test_token_mint_primary_headers_do_not_poison_installation_bucket(self) -> None:
+        api = service.GitHubApi(self.api_config())
+
+        class MintResponse:
+            status = 201
+            headers = {
+                "X-RateLimit-Resource": "core",
+                "X-RateLimit-Limit": "5000",
+                "X-RateLimit-Remaining": "1",
+                "X-RateLimit-Reset": "1200",
+            }
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *arguments: object) -> None:
+                pass
+
+            def read(self, limit: int) -> bytes:
+                return b'{"token":"installation-token"}'
+
+            def geturl(self) -> str:
+                return "https://api.github.invalid/app/installations/99/access_tokens"
+
+        with mock.patch.object(service.time, "time", return_value=1_000), mock.patch.object(
+            api._opener, "open", return_value=MintResponse()
+        ):
+            token = api.installation_token(99, service.GitHubWorkBudget.start())
+
+        self.assertEqual(token, "installation-token")
+        self.assertNotIn(99, api._installation_rates)
+        api.release_installation_token(token)
+
+    def test_transport_serializes_secondary_throttle_observation_before_next_preflight(self) -> None:
+        api = service.GitHubApi(self.api_config())
+        token = "installation-token"
+        api._installation_tokens[api._token_fingerprint(token)] = (99, 1)
+        entered = threading.Event()
+        release = threading.Event()
+        call_lock = threading.Lock()
+        calls = 0
+        failures: list[type[BaseException]] = []
+
+        def throttled(*arguments: object, **keywords: object):
+            nonlocal calls
+            with call_lock:
+                calls += 1
+            entered.set()
+            release.wait(timeout=2)
+            raise urllib.error.HTTPError(
+                "https://api.github.invalid/meta",
+                403,
+                "secondary rate limit",
+                {
+                    "Retry-After": "60",
+                    "X-RateLimit-Resource": "core",
+                    "X-RateLimit-Limit": "5000",
+                    "X-RateLimit-Remaining": "4998",
+                    "X-RateLimit-Reset": "1200",
+                },
+                io.BytesIO(b'{"message":"secondary rate limit"}'),
+            )
+
+        def request() -> None:
+            try:
+                api.request_json("GET", "/meta", token=token)
+            except BaseException as error:
+                failures.append(type(error))
+
+        with mock.patch.object(service.time, "time", return_value=1_000), mock.patch.object(
+            api._opener, "open", side_effect=throttled
+        ):
+            first = threading.Thread(target=request)
+            second = threading.Thread(target=request)
+            first.start()
+            self.assertTrue(entered.wait(timeout=2))
+            second.start()
+            deadline = time.monotonic() + 0.2
+            while calls < 2 and time.monotonic() < deadline:
+                time.sleep(0.005)
+            release.set()
+            first.join(timeout=2)
+            second.join(timeout=2)
+
+        self.assertEqual(calls, 1)
+        self.assertCountEqual(failures, [service.ApiError, service.ServiceError])
+
+    def test_transport_serializes_primary_reserve_observation_before_next_preflight(self) -> None:
+        api = service.GitHubApi(self.api_config())
+        token = "installation-token"
+        api._installation_tokens[api._token_fingerprint(token)] = (99, 1)
+        api._installation_rates[99] = {
+            "remaining": service.MIN_GITHUB_RATE_LIMIT_RESERVE + 2,
+            "reset": 1_200,
+            "blocked_until": 0,
+        }
+        entered = threading.Event()
+        release = threading.Event()
+        call_lock = threading.Lock()
+        calls = 0
+        outcomes: list[type[BaseException] | str] = []
+
+        class ReserveResponse:
+            status = 200
+            headers = {
+                "X-RateLimit-Resource": "core",
+                "X-RateLimit-Limit": "5000",
+                "X-RateLimit-Remaining": str(service.MIN_GITHUB_RATE_LIMIT_RESERVE),
+                "X-RateLimit-Reset": "1200",
+            }
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *arguments: object) -> None:
+                pass
+
+            def read(self, limit: int) -> bytes:
+                return b'{"ok":true}'
+
+            def geturl(self) -> str:
+                return "https://api.github.invalid/meta"
+
+        def opened(*arguments: object, **keywords: object):
+            nonlocal calls
+            with call_lock:
+                calls += 1
+            entered.set()
+            release.wait(timeout=2)
+            return ReserveResponse()
+
+        def request() -> None:
+            try:
+                api.request_json("GET", "/meta", token=token)
+                outcomes.append("success")
+            except BaseException as error:
+                outcomes.append(type(error))
+
+        with mock.patch.object(service.time, "time", return_value=1_000), mock.patch.object(
+            api._opener, "open", side_effect=opened
+        ):
+            first = threading.Thread(target=request)
+            second = threading.Thread(target=request)
+            first.start()
+            self.assertTrue(entered.wait(timeout=2))
+            second.start()
+            deadline = time.monotonic() + 0.2
+            while calls < 2 and time.monotonic() < deadline:
+                time.sleep(0.005)
+            release.set()
+            first.join(timeout=2)
+            second.join(timeout=2)
+
+        self.assertEqual(calls, 1)
+        self.assertCountEqual(outcomes, ["success", service.ServiceError])
 
     def test_stdlib_rs256_jwt_has_valid_pkcs1_signature_and_bound_claims(self) -> None:
         token = service.create_app_jwt(APP_ID, TEST_RSA_PRIVATE_KEY, now=1_800_000_000)
