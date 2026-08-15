@@ -120,6 +120,15 @@ invalid workflow events never write. Concurrent successful deliveries may
 create duplicate checks, but every such check is an identical success and a
 valid redelivery converges all exact App-owned duplicates.
 
+The production envelope admits at most two active request workers. Each GitHub
+response is capped at 8 MiB; one webhook is capped at 24 MiB of aggregate API
+responses, 25,000 recursive tree entries, 512 decoded blobs, and 8 MiB of
+decoded blob bytes. The 2026-08-15 Ambush `main` tree was 3,938 entries and its
+recursive-tree response was 1,088,054 bytes, so the entry and single-response
+caps retain more than sixfold and sevenfold observed headroom respectively.
+Deploy with at least 512 MiB memory; smaller containers are outside this
+reviewed concurrency/resource envelope.
+
 The branch rule pins the generation-specific required context to this App's
 numeric ID, so an old generation or forged same-name Actions check is
 irrelevant. The generation digest binds exact `policy.toml`, `transitions.toml`,

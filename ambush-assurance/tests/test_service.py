@@ -1297,6 +1297,58 @@ class BoundedServerTests(unittest.TestCase):
         self.assertEqual(self.server.worker_errors, 0)
 
 
+class WorkBudgetTests(unittest.TestCase):
+    def test_production_envelope_has_live_tree_headroom_and_two_workers(self) -> None:
+        live_tree_entries = 3_938
+        live_tree_response_bytes = 1_088_054
+
+        self.assertEqual(service.MAX_CONCURRENT_REQUESTS, 2)
+        self.assertEqual(service.MAX_API_BYTES, 8 * 1024 * 1024)
+        self.assertEqual(service.MAX_GITHUB_RESPONSE_BYTES, 24 * 1024 * 1024)
+        self.assertEqual(service.MAX_GITHUB_DECODED_BLOB_BYTES, 8 * 1024 * 1024)
+        self.assertEqual(service.MAX_GITHUB_TREE_ENTRIES, 25_000)
+        self.assertGreater(service.MAX_GITHUB_TREE_ENTRIES, live_tree_entries * 6)
+        self.assertGreater(service.MAX_API_BYTES, live_tree_response_bytes * 7)
+
+    def test_each_work_counter_accepts_exact_boundary_and_rejects_one_more(self) -> None:
+        def budget() -> service.GitHubWorkBudget:
+            return service.GitHubWorkBudget(
+                deadline=time.monotonic() + 10,
+                max_api_calls=2,
+                max_response_bytes=8,
+                max_tree_entries=3,
+                max_blobs=2,
+                max_decoded_blob_bytes=5,
+            )
+
+        api_calls = budget()
+        api_calls.consume_api_call()
+        api_calls.consume_api_call()
+        with self.assertRaisesRegex(service.ServiceError, "API-call"):
+            api_calls.consume_api_call()
+
+        responses = budget()
+        responses.consume_response_bytes(8)
+        with self.assertRaisesRegex(service.ServiceError, "response-byte"):
+            responses.consume_response_bytes(1)
+
+        trees = budget()
+        trees.consume_tree_entries(3)
+        with self.assertRaisesRegex(service.ServiceError, "tree-entry"):
+            trees.consume_tree_entries(1)
+
+        blobs = budget()
+        blobs.consume_blob(2)
+        blobs.consume_blob(3)
+        with self.assertRaisesRegex(service.ServiceError, "blob-count"):
+            blobs.consume_blob(0)
+
+        decoded = budget()
+        decoded.consume_blob(5)
+        with self.assertRaisesRegex(service.ServiceError, "decoded-blob-byte"):
+            decoded.consume_blob(1)
+
+
 class HealthHandlerTests(unittest.TestCase):
     def test_stdlib_rs256_jwt_has_valid_pkcs1_signature_and_bound_claims(self) -> None:
         token = service.create_app_jwt(APP_ID, TEST_RSA_PRIVATE_KEY, now=1_800_000_000)
