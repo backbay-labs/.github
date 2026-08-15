@@ -132,7 +132,14 @@ PEM/DER parser and RS256 GitHub App JWT signer. It:
   repository installation, so a `403` or `429` opens the correct secondary
   circuit before another call. `Retry-After` is authoritative; a primary-zero
   response uses `X-RateLimit-Reset`; otherwise GitHub's documented one-minute
-  minimum applies. Unscoped App-JWT throttles open a process-global circuit.
+  minimum applies. Primary remaining/reset evidence and the secondary throttle
+  deadline are independent: expiry of either clears only its own circuit, and
+  preflight refuses while either remains active. Unscoped App-JWT throttles open
+  a process-global circuit. A circuit transition atomically makes `/readyz`
+  false and closes new webhook admission. Readiness reopens only after App-JWT
+  proof of the exact App and repository installation plus an installation-token
+  lookup of the exact Ambush repository whose response proves the current
+  installation `core` bucket above the reserve.
   Token fingerprints are reference-counted only while an event uses them and
   are removed in `finally`. Requests stop before the installation's
   authoritative remaining count crosses the 1,000-request reserve;
@@ -140,9 +147,15 @@ PEM/DER parser and RS256 GitHub App JWT signer. It:
   readiness state at `GET /readyz`, without reading candidate data. Transient
   startup API or rate failures leave liveness available and readiness false;
   one bounded background probe per minute retries through the same rate circuit.
-  A signed installation mismatch immediately revokes readiness and starts the
-  same authenticated repository-installation revalidation; the delivery ID is
-  never trusted as the replacement binding;
+  A signed installation mismatch never changes or revokes the currently
+  authenticated binding. It starts at most one background App-JWT repository-
+  installation recheck while current traffic remains available. If GitHub proves
+  the binding unchanged, that mismatch installation ID is disqualified for the
+  rest of the authenticated binding's lifetime so captured old deliveries
+  cannot spend two API calls per replay. Only the authenticated recheck may
+  atomically replace or demote the binding. The triggering delivery remains
+  ignored and must be manually redelivered if the recheck proves a genuine new
+  installation;
 
 The service is stateless and remote-monotone. Event order, delivery IDs, and
 restarts cannot demote a success because invalid workflow events never write.
@@ -179,9 +192,14 @@ still matches the source-controlled configuration. See
 
 GitHub expects a 2xx webhook response within roughly 10 seconds and does not
 automatically redeliver failures. The I/O path therefore returns `202` only
-after bounded queue admission. A full queue, crash, or outage stays fail-closed
-and requires an operator to use GitHub's recent-delivery redelivery UI/API; the
-required check remains absent until a delivery is reprocessed. See
+after bounded queue admission. If accepted work discovers a rate circuit, it
+keeps its queue slot and is retained in bounded process memory without sleeping
+a verifier worker. Later deliveries receive `503`; after authenticated capacity
+reproof, the retained item resumes, and an explicit duplicate redelivery is
+idempotent. A full queue, process crash before retained work finishes, or outage
+stays fail-closed and requires an operator to use GitHub's recent-delivery
+redelivery UI/API; the required check remains absent until a delivery is
+reprocessed. See
 [handling failed webhook deliveries](https://docs.github.com/en/webhooks/using-webhooks/handling-failed-webhook-deliveries).
 
 The branch rule pins the generation-specific required context to this App's

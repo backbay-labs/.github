@@ -9,6 +9,7 @@ workflow, hook, checkout, archive, or executable is ever run.
 from __future__ import annotations
 
 import base64
+from contextlib import contextmanager
 import dataclasses
 import datetime as dt
 import hashlib
@@ -23,7 +24,7 @@ import socket
 import sys
 import threading
 import time
-from typing import Mapping, Sequence
+from typing import Callable, Iterator, Mapping, Sequence
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -87,6 +88,10 @@ class ApiError(ServiceError):
     def __init__(self, status: int) -> None:
         super().__init__(f"GitHub API request failed closed with HTTP {status}")
         self.status = status
+
+
+class RateCapacityError(ServiceError):
+    """A known GitHub rate circuit forbids accepting more durable work."""
 
 
 class ReadinessIdentityError(ServiceError):
@@ -385,10 +390,20 @@ class GitHubApi:
         # and secondary-limit race for the next request. Keep that observation in
         # the same serialized transport critical section as its preflight.
         self._transport_lock = _GITHUB_TRANSPORT_LOCK
-        self._rate_lock = threading.Lock()
+        self._rate_lock = threading.RLock()
         self._installation_tokens: dict[bytes, tuple[int, int]] = {}
         self._installation_rates: dict[int, dict[str, int | None]] = {}
         self._global_blocked_until = 0
+        self._capacity_blocked_callback: Callable[[], None] | None = None
+
+    def set_capacity_blocked_callback(self, callback: Callable[[], None]) -> None:
+        with self._rate_lock:
+            self._capacity_blocked_callback = callback
+
+    def _notify_capacity_blocked_locked(self) -> None:
+        callback = self._capacity_blocked_callback
+        if callback is not None:
+            callback()
 
     @staticmethod
     def _token_fingerprint(token: str) -> bytes:
@@ -399,42 +414,76 @@ class GitHubApi:
             registered = self._installation_tokens.get(self._token_fingerprint(token))
             return registered[0] if registered is not None else None
 
-    def assert_installation_rate_capacity(self, installation_id: int) -> None:
-        now = int(time.time())
-        with self._rate_lock:
-            state = self._installation_rates.get(installation_id)
-            if state is None:
-                return
-            blocked_until = int(state["blocked_until"] or 0)
-            reset = int(state["reset"] or 0)
-            if reset and now >= reset:
-                state["remaining"] = None
-                state["reset"] = 0
-                if blocked_until <= now:
-                    state["blocked_until"] = 0
-                    blocked_until = 0
-            if blocked_until and now < blocked_until:
-                raise ServiceError("GitHub API rate-limit reserve circuit is open")
-            if blocked_until and now >= blocked_until:
-                state.update(remaining=None, reset=0, blocked_until=0)
-            remaining = state["remaining"]
-            if remaining is not None:
-                if int(remaining) <= MIN_GITHUB_RATE_LIMIT_RESERVE:
-                    state["blocked_until"] = max(
-                        int(state["reset"] or 0), now + RATE_LIMIT_UNKNOWN_BLOCK_SECONDS
-                    )
-                    raise ServiceError("GitHub API rate-limit reserve is exhausted")
+    @staticmethod
+    def _new_installation_rate_state() -> dict[str, int | None]:
+        return {
+            "remaining": None,
+            "reset": 0,
+            "primary_blocked_until": 0,
+            "secondary_blocked_until": 0,
+        }
+
+    def _assert_installation_rate_capacity_locked(
+        self, installation_id: int, now: int, *, consume: bool
+    ) -> None:
+        state = self._installation_rates.get(installation_id)
+        if state is None:
+            return
+        reset = int(state["reset"] or 0)
+        primary_blocked_until = int(state["primary_blocked_until"] or 0)
+        secondary_blocked_until = int(state["secondary_blocked_until"] or 0)
+        if reset and now >= reset:
+            state["remaining"] = None
+            state["reset"] = 0
+        if primary_blocked_until and now >= primary_blocked_until:
+            state["primary_blocked_until"] = 0
+            primary_blocked_until = 0
+        if secondary_blocked_until and now >= secondary_blocked_until:
+            state["secondary_blocked_until"] = 0
+            secondary_blocked_until = 0
+        if primary_blocked_until:
+            self._notify_capacity_blocked_locked()
+            raise RateCapacityError("GitHub API primary rate-limit circuit is open")
+        if secondary_blocked_until:
+            self._notify_capacity_blocked_locked()
+            raise RateCapacityError("GitHub API secondary rate-limit circuit is open")
+        remaining = state["remaining"]
+        if remaining is not None:
+            if int(remaining) <= MIN_GITHUB_RATE_LIMIT_RESERVE:
+                self._notify_capacity_blocked_locked()
+                raise RateCapacityError("GitHub API rate-limit reserve is exhausted")
+            if consume:
                 # Reserve this request locally before it is sent. Authoritative response
                 # headers can only lower the process view, never raise it within a window.
                 state["remaining"] = int(remaining) - 1
 
-    def _assert_global_rate_capacity(self) -> None:
-        now = int(time.time())
+    def assert_installation_rate_capacity(self, installation_id: int) -> None:
         with self._rate_lock:
-            if self._global_blocked_until and now < self._global_blocked_until:
-                raise ServiceError("GitHub API global rate-limit circuit is open")
-            if self._global_blocked_until and now >= self._global_blocked_until:
-                self._global_blocked_until = 0
+            self._assert_installation_rate_capacity_locked(
+                installation_id, int(time.time()), consume=True
+            )
+
+    def _assert_global_rate_capacity_locked(self, now: int) -> None:
+        if self._global_blocked_until and now < self._global_blocked_until:
+            self._notify_capacity_blocked_locked()
+            raise RateCapacityError("GitHub API global rate-limit circuit is open")
+        if self._global_blocked_until and now >= self._global_blocked_until:
+            self._global_blocked_until = 0
+
+    def _assert_global_rate_capacity(self) -> None:
+        with self._rate_lock:
+            self._assert_global_rate_capacity_locked(int(time.time()))
+
+    @contextmanager
+    def admission_guard(self, installation_id: int | None) -> Iterator[None]:
+        with self._rate_lock:
+            now = int(time.time())
+            self._assert_global_rate_capacity_locked(now)
+            if installation_id is not None:
+                self._assert_installation_rate_capacity_locked(
+                    installation_id, now, consume=False
+                )
+            yield
 
     def _before_request(
         self, token: str, secondary_installation_id: int | None = None
@@ -455,31 +504,43 @@ class GitHubApi:
         # circuit, but its primary headers must not poison installation capacity.
         return token_installation_id, capacity_installation_id
 
-    def _block_rate_requests(self, installation_id: int, until: int) -> None:
+    def _block_primary_rate_requests(self, installation_id: int, until: int) -> None:
         with self._rate_lock:
             state = self._installation_rates.setdefault(
                 installation_id,
-                {"remaining": None, "reset": 0, "blocked_until": 0},
+                self._new_installation_rate_state(),
             )
-            state["blocked_until"] = max(int(state["blocked_until"] or 0), until)
+            state["primary_blocked_until"] = max(
+                int(state["primary_blocked_until"] or 0), until
+            )
+            self._notify_capacity_blocked_locked()
 
     def _block_secondary_rate_requests(
         self, installation_id: int | None, until: int
     ) -> None:
         if installation_id is not None:
-            self._block_rate_requests(installation_id, until)
+            with self._rate_lock:
+                state = self._installation_rates.setdefault(
+                    installation_id,
+                    self._new_installation_rate_state(),
+                )
+                state["secondary_blocked_until"] = max(
+                    int(state["secondary_blocked_until"] or 0), until
+                )
+                self._notify_capacity_blocked_locked()
             return
         with self._rate_lock:
             self._global_blocked_until = max(self._global_blocked_until, until)
+            self._notify_capacity_blocked_locked()
 
     def _observe_secondary_rate_limit(
         self,
         status: int,
         headers: Mapping[str, str],
         installation_id: int | None,
-    ) -> None:
+    ) -> bool:
         if status not in {403, 429}:
-            return
+            return False
         now = int(time.time())
         retry_after_raw = headers.get("Retry-After")
         if retry_after_raw is not None:
@@ -505,6 +566,7 @@ class GitHubApi:
         else:
             until = now + SECONDARY_RATE_LIMIT_MINIMUM_BACKOFF_SECONDS
         self._block_secondary_rate_requests(installation_id, until)
+        return True
 
     def _observe_rate_headers(
         self, headers: Mapping[str, str], installation_id: int | None
@@ -524,8 +586,11 @@ class GitHubApi:
             or re.fullmatch(r"[0-9]+", str(reset_raw)) is None
         ):
             if installation_id is not None:
-                self._block_rate_requests(
+                self._block_primary_rate_requests(
                     installation_id, now + RATE_LIMIT_UNKNOWN_BLOCK_SECONDS
+                )
+                raise RateCapacityError(
+                    "GitHub API response omitted valid rate-limit headers"
                 )
             raise ServiceError("GitHub API response omitted valid rate-limit headers")
         limit = int(str(limit_raw))
@@ -542,8 +607,11 @@ class GitHubApi:
             )
         ):
             if installation_id is not None:
-                self._block_rate_requests(
+                self._block_primary_rate_requests(
                     installation_id, now + RATE_LIMIT_UNKNOWN_BLOCK_SECONDS
+                )
+                raise RateCapacityError(
+                    "GitHub API response had an invalid rate-limit reset"
                 )
             raise ServiceError("GitHub API response had an invalid rate-limit reset")
         if installation_id is None:
@@ -551,7 +619,7 @@ class GitHubApi:
         with self._rate_lock:
             state = self._installation_rates.setdefault(
                 installation_id,
-                {"remaining": None, "reset": 0, "blocked_until": 0},
+                self._new_installation_rate_state(),
             )
             current_reset = int(state["reset"] or 0)
             if current_reset and reset < current_reset:
@@ -560,18 +628,26 @@ class GitHubApi:
                 return
             if current_reset and reset > current_reset:
                 if now < current_reset:
-                    state["blocked_until"] = max(
-                        int(state["blocked_until"] or 0),
+                    state["primary_blocked_until"] = max(
+                        int(state["primary_blocked_until"] or 0),
                         now + RATE_LIMIT_UNKNOWN_BLOCK_SECONDS,
                     )
-                    raise ServiceError(
+                    self._notify_capacity_blocked_locked()
+                    raise RateCapacityError(
                         "GitHub API rate-limit window advanced before its reset"
                     )
-                state.update(remaining=None, reset=0, blocked_until=0)
+                state["remaining"] = None
+                state["reset"] = 0
             if remaining < MIN_GITHUB_RATE_LIMIT_RESERVE:
-                state["blocked_until"] = max(reset, now + 1)
+                current = state["remaining"]
+                state["remaining"] = (
+                    remaining
+                    if current is None
+                    else min(int(current), remaining)
+                )
                 state["reset"] = reset
-                raise ServiceError(
+                self._notify_capacity_blocked_locked()
+                raise RateCapacityError(
                     "GitHub API response crossed the protected rate-limit reserve"
                 )
             current = state["remaining"]
@@ -661,7 +737,7 @@ class GitHubApi:
                 status = response.status
                 final_url = response.geturl()
         except urllib.error.HTTPError as error:
-            self._observe_secondary_rate_limit(
+            secondary_limited = self._observe_secondary_rate_limit(
                 error.code, error.headers, secondary_scope
             )
             raw_error = error.read(min(actual_response_limit, 8192) + 1)
@@ -669,7 +745,18 @@ class GitHubApi:
                 budget.consume_response_bytes(len(raw_error))
             if 300 <= error.code < 400:
                 raise ServiceError("GitHub API redirect was rejected") from error
-            self._observe_rate_headers(error.headers, primary_scope)
+            try:
+                self._observe_rate_headers(error.headers, primary_scope)
+            except ServiceError as rate_error:
+                if secondary_limited:
+                    raise RateCapacityError(
+                        "GitHub API rejected the request while a rate circuit opened"
+                    ) from rate_error
+                raise
+            if secondary_limited:
+                raise RateCapacityError(
+                    "GitHub API rejected the request while a rate circuit opened"
+                ) from error
             raise ApiError(error.code) from error
         except (OSError, TimeoutError) as error:
             raise ServiceError(f"GitHub API transport failed: {error}") from error
@@ -771,6 +858,27 @@ class GitHubApi:
                     installation_id,
                     references - 1,
                 )
+
+    def prove_installation_repository_capacity(
+        self, installation_id: int, budget: GitHubWorkBudget
+    ) -> None:
+        token = self.installation_token(installation_id, budget)
+        try:
+            repository = self.request_json(
+                "GET",
+                "/repos/backbay-labs/ambush",
+                token=token,
+                budget=budget,
+            )
+        finally:
+            self.release_installation_token(token)
+        if (
+            repository.get("id") != REPOSITORY_ID
+            or repository.get("full_name") != REPOSITORY
+        ):
+            raise ReadinessIdentityError(
+                "installation token did not resolve the exact Ambush repository"
+            )
 
 
 class GitHubSnapshot:
@@ -966,6 +1074,7 @@ class QueuedVerification:
     delivery_marker: str
     key: tuple[int, int]
     head_repository_id: int
+    installation_id: int
 
 
 class WebhookApplication:
@@ -998,6 +1107,7 @@ class WebhookApplication:
         self._queue_pending = 0
         self._pending_keys: set[tuple[int, int]] = set()
         self._pending_by_head_repository: dict[int, int] = {}
+        self._deferred_verifications: dict[tuple[int, int], QueuedVerification] = {}
         self._queue_started = False
         self._queue_accepting = True
         self._queue_closed = False
@@ -1006,9 +1116,25 @@ class WebhookApplication:
         self._readiness_stop = threading.Event()
         self._readiness_thread: threading.Thread | None = None
         self._readiness_retryable = True
+        self._capacity_block_epoch = 0
+        self._capacity_proved_epoch = 0
         self._installation_id: int | None = None
+        self._installation_recheck_thread: threading.Thread | None = None
+        self._pending_installation_mismatches: set[int] = set()
+        self._authenticated_stale_installations: set[int] = set()
+        self.api.set_capacity_blocked_callback(self._rate_capacity_blocked)
 
-    def _probe_remote_identity(self, app_jwt: str) -> None:
+    def _rate_capacity_blocked(self) -> None:
+        with self._readiness_lock:
+            self._capacity_block_epoch += 1
+            self.ready = False
+            self._readiness_retryable = True
+        self.start_readiness_worker()
+
+    def _probe_remote_identity(self, app_jwt: str) -> int:
+        with self._readiness_lock:
+            capacity_epoch = self._capacity_block_epoch
+            require_capacity_proof = capacity_epoch > self._capacity_proved_epoch
         budget = GitHubWorkBudget.start()
         app_identity = self.api.request_json(
             "GET", "/app", token=app_jwt, budget=budget
@@ -1038,14 +1164,39 @@ class WebhookApplication:
             raise ReadinessIdentityError(
                 "GitHub repository installation did not match Ambush and GITHUB_APP_ID"
             )
-        with self._readiness_lock:
-            if self._installation_id not in {None, installation_id}:
-                raise ReadinessIdentityError(
-                    "GitHub repository installation changed during one process generation"
+        if require_capacity_proof:
+            self.api.prove_installation_repository_capacity(
+                installation_id, budget
+            )
+        with self.api.admission_guard(installation_id):
+            with self._readiness_lock:
+                if self._capacity_block_epoch != capacity_epoch:
+                    raise RateCapacityError(
+                        "GitHub rate capacity changed during readiness proof"
+                    )
+                prior_installation_id = self._installation_id
+                if (
+                    prior_installation_id is not None
+                    and prior_installation_id != installation_id
+                ):
+                    self._authenticated_stale_installations.clear()
+                    self._authenticated_stale_installations.add(
+                        prior_installation_id
+                    )
+                self._authenticated_stale_installations.update(
+                    mismatch
+                    for mismatch in self._pending_installation_mismatches
+                    if mismatch != installation_id
                 )
-            self._installation_id = installation_id
-            self.ready = True
-            self._readiness_retryable = False
+                self._pending_installation_mismatches.clear()
+                self._installation_id = installation_id
+                if require_capacity_proof:
+                    self._capacity_proved_epoch = capacity_epoch
+                self.ready = True
+                self._readiness_retryable = False
+        with self._queue_lock:
+            self._resume_deferred_verifications_locked()
+        return installation_id
 
     def refresh_readiness(self) -> bool:
         with self._readiness_lock:
@@ -1053,7 +1204,11 @@ class WebhookApplication:
                 return True
             if not self._readiness_retryable:
                 return False
+            installation_id = self._installation_id
         try:
+            if installation_id is not None:
+                with self.api.admission_guard(installation_id):
+                    pass
             app_jwt = create_app_jwt(
                 self.config.app_id, self.config.private_key_pem
             )
@@ -1111,20 +1266,102 @@ class WebhookApplication:
             )
             self._readiness_thread.start()
 
-    def _bind_installation(self, installation_id: int) -> None:
-        restart_readiness = False
+    def _installation_recheck_worker(self) -> None:
+        current = threading.current_thread()
+        capacity_blocked = False
+        try:
+            while not self._readiness_stop.is_set():
+                try:
+                    app_jwt = create_app_jwt(
+                        self.config.app_id, self.config.private_key_pem
+                    )
+                    self._probe_remote_identity(app_jwt)
+                    return
+                except ReadinessIdentityError as error:
+                    with self._readiness_lock:
+                        self.ready = False
+                        self._installation_id = None
+                        self._readiness_retryable = False
+                    print(
+                        "GitHub installation recheck failed closed "
+                        f"type={type(error).__name__}",
+                        file=sys.stderr,
+                    )
+                    return
+                except RateCapacityError:
+                    capacity_blocked = True
+                    return
+                except ServiceError as error:
+                    print(
+                        "GitHub installation recheck will retry "
+                        f"type={type(error).__name__}",
+                        file=sys.stderr,
+                    )
+                    if self._readiness_stop.wait(READINESS_RETRY_INTERVAL_SECONDS):
+                        return
+        finally:
+            restart_installation_recheck = False
+            with self._readiness_lock:
+                if self._installation_recheck_thread is current:
+                    self._installation_recheck_thread = None
+                    restart_installation_recheck = (
+                        not capacity_blocked
+                        and not self._readiness_stop.is_set()
+                        and any(
+                            mismatch != self._installation_id
+                            and mismatch not in self._authenticated_stale_installations
+                            for mismatch in self._pending_installation_mismatches
+                        )
+                    )
+            if restart_installation_recheck:
+                with self._readiness_lock:
+                    pending = next(
+                        (
+                            mismatch
+                            for mismatch in self._pending_installation_mismatches
+                            if mismatch != self._installation_id
+                            and mismatch not in self._authenticated_stale_installations
+                        ),
+                        None,
+                    )
+                if pending is not None:
+                    self._schedule_installation_recheck(pending)
+
+    def _schedule_installation_recheck(self, installation_id: int) -> None:
         with self._readiness_lock:
-            if self.ready and self._installation_id != installation_id:
-                # A valid signed delivery can outlive an App reinstall. It is not
-                # authority to trust the new ID, but it is sufficient evidence that
-                # the old ready binding is no longer safe. Re-prove from GitHub.
-                self.ready = False
-                self._installation_id = None
-                self._readiness_retryable = True
-                restart_readiness = True
+            if (
+                installation_id == self._installation_id
+                or installation_id in self._authenticated_stale_installations
+            ):
+                return
+            self._pending_installation_mismatches.add(installation_id)
+            if self._installation_recheck_thread is not None:
+                return
+            self._installation_recheck_thread = threading.Thread(
+                target=self._installation_recheck_worker,
+                name="ambush-assurance-installation-recheck",
+                daemon=True,
+            )
+            self._installation_recheck_thread.start()
+
+    def wait_for_installation_recheck(self, timeout: float) -> bool:
+        deadline = time.monotonic() + timeout
+        while True:
+            with self._readiness_lock:
+                worker = self._installation_recheck_thread
+            if worker is None:
+                return True
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                return False
+            worker.join(min(remaining, 0.05))
+
+    def _bind_installation(self, installation_id: int) -> None:
+        with self._readiness_lock:
             bound = self.ready and self._installation_id == installation_id
-        if restart_readiness:
-            self.start_readiness_worker()
+            should_recheck = self.ready and not bound
+        if should_recheck:
+            self._schedule_installation_recheck(installation_id)
         if not bound:
             raise VerificationError(
                 "signed webhook installation ID differs from the ready Ambush installation"
@@ -1150,9 +1387,13 @@ class WebhookApplication:
                 if item is self._queue_sentinel:
                     return
                 assert isinstance(item, QueuedVerification)
+                deferred = False
                 try:
-                    result = self._handle_workflow_run(item.root)
+                    result = self._handle_workflow_run(
+                        item.root, retain_on_capacity=True
+                    )
                     outcome = str(result[1].get("status", "error"))
+                    deferred = outcome == "deferred"
                 except Exception as error:
                     outcome = "worker-error"
                     print(
@@ -1167,21 +1408,45 @@ class WebhookApplication:
             finally:
                 if item is not self._queue_sentinel:
                     with self._queue_idle:
-                        self._pending_keys.discard(item.key)
-                        head_pending = self._pending_by_head_repository.get(
-                            item.head_repository_id, 0
-                        )
-                        if head_pending <= 1:
-                            self._pending_by_head_repository.pop(
-                                item.head_repository_id, None
-                            )
+                        if deferred:
+                            self._deferred_verifications[item.key] = item
                         else:
-                            self._pending_by_head_repository[item.head_repository_id] = (
-                                head_pending - 1
+                            self._pending_keys.discard(item.key)
+                            head_pending = self._pending_by_head_repository.get(
+                                item.head_repository_id, 0
                             )
-                        self._queue_pending -= 1
+                            if head_pending <= 1:
+                                self._pending_by_head_repository.pop(
+                                    item.head_repository_id, None
+                                )
+                            else:
+                                self._pending_by_head_repository[item.head_repository_id] = (
+                                    head_pending - 1
+                                )
+                            self._queue_pending -= 1
+                            self._resume_deferred_verifications_locked()
                         self._queue_idle.notify_all()
                 self._work_queue.task_done()
+
+    def _resume_deferred_verifications_locked(self) -> None:
+        if not self.ready or not self._queue_accepting:
+            return
+        for key, item in list(self._deferred_verifications.items()):
+            try:
+                self._work_queue.put_nowait(item)
+            except queue.Full:
+                return
+            del self._deferred_verifications[key]
+
+    def wait_for_deferred(self, timeout: float) -> bool:
+        deadline = time.monotonic() + timeout
+        with self._queue_idle:
+            while not self._deferred_verifications:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    return False
+                self._queue_idle.wait(remaining)
+            return True
 
     def wait_for_idle(self, timeout: float) -> bool:
         deadline = time.monotonic() + timeout
@@ -1199,10 +1464,18 @@ class WebhookApplication:
         if readiness_thread is not None:
             readiness_thread.join(timeout)
         readiness_stopped = readiness_thread is None or not readiness_thread.is_alive()
+        installation_recheck_thread = self._installation_recheck_thread
+        if installation_recheck_thread is not None:
+            installation_recheck_thread.join(timeout)
+        installation_recheck_stopped = (
+            installation_recheck_thread is None
+            or not installation_recheck_thread.is_alive()
+        )
         with self._queue_lock:
             if self._queue_closed:
                 return (
                     readiness_stopped
+                    and installation_recheck_stopped
                     and self._queue_pending == 0
                     and not any(worker.is_alive() for worker in self._verification_threads)
                 )
@@ -1210,7 +1483,7 @@ class WebhookApplication:
             started = self._queue_started
         drained = self.wait_for_idle(timeout)
         if not started:
-            return drained and readiness_stopped
+            return drained and readiness_stopped and installation_recheck_stopped
         if not drained:
             return False
         for _ in self._verification_threads:
@@ -1222,7 +1495,12 @@ class WebhookApplication:
         if stopped:
             with self._queue_lock:
                 self._queue_closed = True
-        return drained and stopped and readiness_stopped
+        return (
+            drained
+            and stopped
+            and readiness_stopped
+            and installation_recheck_stopped
+        )
 
     def _check_runs_path(self, head_sha: str, page: int) -> str:
         query = urllib.parse.urlencode(
@@ -1589,7 +1867,12 @@ class WebhookApplication:
             raise VerificationError("live pull requests expose ambiguous base/head/merge contexts")
         return matches
 
-    def _handle_workflow_run(self, root: dict[str, object]) -> tuple[int, dict[str, object]]:
+    def _handle_workflow_run(
+        self,
+        root: dict[str, object],
+        *,
+        retain_on_capacity: bool = False,
+    ) -> tuple[int, dict[str, object]]:
         if root.get("action") != "completed":
             return 202, {"status": "ignored", "reason": "action"}
         repository = _object(root.get("repository"), "repository")
@@ -1664,6 +1947,10 @@ class WebhookApplication:
                 result.transition_expires_at,
             )
             return 200, {"status": "completed", "conclusion": "success", "head_sha": head_sha}
+        except RateCapacityError:
+            if retain_on_capacity:
+                return 202, {"status": "deferred", "reason": "capacity"}
+            return 202, {"status": "blocked", "reason": "capacity"}
         except (ServiceError, VerificationError, OSError):
             return 202, {"status": "blocked", "reason": "verification"}
         finally:
@@ -1702,6 +1989,10 @@ class WebhookApplication:
             head_repository_id = _positive_int(
                 head_repository.get("id"), "workflow_run.head_repository.id"
             )
+            installation = _object(root.get("installation"), "installation")
+            installation_id = _positive_int(
+                installation.get("id"), "installation.id"
+            )
         except (ServiceError, VerificationError, UnicodeDecodeError, json.JSONDecodeError) as error:
             return 400, {"error": str(error)}
         return QueuedVerification(
@@ -1709,6 +2000,7 @@ class WebhookApplication:
             delivery_marker=delivery_marker,
             key=(run_id, run_attempt),
             head_repository_id=head_repository_id,
+            installation_id=installation_id,
         )
 
     def handle_webhook(self, headers: Mapping[str, str], body: bytes) -> tuple[int, dict[str, object]]:
@@ -1730,28 +2022,55 @@ class WebhookApplication:
         envelope = self._verified_envelope(headers, body)
         if isinstance(envelope, tuple):
             return envelope  # type: ignore[return-value]
-        if not self.ready:
+        installation_mismatch = False
+        try:
+            # The outer guard freezes rate state while readiness, installation
+            # binding, and queue admission reach one linearization point.
+            with self.api.admission_guard(None):
+                with self._readiness_lock:
+                    installation_id = self._installation_id
+                    if not self.ready or installation_id is None:
+                        return 503, {
+                            "error": "assurance service is not ready; manually redeliver"
+                        }
+                    if envelope.installation_id != installation_id:
+                        installation_mismatch = True
+                if not installation_mismatch:
+                    with self.api.admission_guard(installation_id):
+                        with self._queue_lock:
+                            if not self._queue_accepting:
+                                return 503, {
+                                    "error": "verification queue is closed; manually redeliver"
+                                }
+                            if envelope.key in self._pending_keys:
+                                return 202, {"status": "queued"}
+                            head_pending = self._pending_by_head_repository.get(
+                                envelope.head_repository_id, 0
+                            )
+                            if head_pending >= MAX_PENDING_PER_HEAD_REPOSITORY:
+                                return 503, {
+                                    "error": "head repository verification limit reached; manually redeliver"
+                                }
+                            try:
+                                self._work_queue.put_nowait(envelope)
+                            except queue.Full:
+                                return 503, {
+                                    "error": "verification queue is full; manually redeliver"
+                                }
+                            self._pending_keys.add(envelope.key)
+                            self._pending_by_head_repository[
+                                envelope.head_repository_id
+                            ] = head_pending + 1
+                            self._queue_pending += 1
+                            self._start_verification_workers_locked()
+        except RateCapacityError:
             return 503, {"error": "assurance service is not ready; manually redeliver"}
-        with self._queue_lock:
-            if not self._queue_accepting:
-                return 503, {"error": "verification queue is closed; manually redeliver"}
-            if envelope.key in self._pending_keys:
-                return 202, {"status": "queued"}
-            head_pending = self._pending_by_head_repository.get(
-                envelope.head_repository_id, 0
-            )
-            if head_pending >= MAX_PENDING_PER_HEAD_REPOSITORY:
-                return 503, {
-                    "error": "head repository verification limit reached; manually redeliver"
-                }
-            try:
-                self._work_queue.put_nowait(envelope)
-            except queue.Full:
-                return 503, {"error": "verification queue is full; manually redeliver"}
-            self._pending_keys.add(envelope.key)
-            self._pending_by_head_repository[envelope.head_repository_id] = head_pending + 1
-            self._queue_pending += 1
-            self._start_verification_workers_locked()
+        if installation_mismatch:
+            # A signed delivery is not installation authority. Keep the remotely
+            # authenticated binding live and schedule one deduplicated App-JWT
+            # recheck outside the admission locks.
+            self._schedule_installation_recheck(envelope.installation_id)
+            return 202, {"status": "ignored", "reason": "installation"}
         return 202, {"status": "queued"}
 
 
