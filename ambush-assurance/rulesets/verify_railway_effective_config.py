@@ -149,6 +149,19 @@ def _require_exact(document: object, expected: object, label: str) -> None:
         raise EvidenceError(f"{label} is not the exact reviewed shape")
 
 
+def _strict_json_object(pairs: list[tuple[str, object]]) -> dict[str, object]:
+    document: dict[str, object] = {}
+    for key, value in pairs:
+        if key in document:
+            raise EvidenceError("Railway evidence contains a duplicate JSON object key")
+        document[key] = value
+    return document
+
+
+def _reject_json_constant(_constant: str) -> object:
+    raise EvidenceError("Railway evidence contains a non-standard JSON constant")
+
+
 def _load_regular_json(path: Path) -> object:
     try:
         metadata = path.lstat()
@@ -163,7 +176,11 @@ def _load_regular_json(path: Path) -> object:
     if len(raw) != metadata.st_size:
         raise EvidenceError(f"Railway evidence changed while it was read: {path}")
     try:
-        return json.loads(raw)
+        return json.loads(
+            raw,
+            object_pairs_hook=_strict_json_object,
+            parse_constant=_reject_json_constant,
+        )
     except (UnicodeDecodeError, json.JSONDecodeError) as error:
         raise EvidenceError(f"Railway evidence is not valid JSON: {path}") from error
 

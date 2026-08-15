@@ -47,6 +47,60 @@ EFFECTIVE_SPEC.loader.exec_module(effective_config)
 
 
 class AppRulesetTests(unittest.TestCase):
+    def assert_railway_json_rejected(self, raw: bytes, diagnostic: str) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            evidence_path = Path(directory) / "railway-evidence.json"
+            evidence_path.write_bytes(raw)
+            with self.assertRaisesRegex(effective_config.EvidenceError, diagnostic):
+                effective_config._load_regular_json(evidence_path)
+            command = [
+                sys.executable,
+                "-I",
+                "-B",
+                str(
+                    PACKAGE_ROOT
+                    / "rulesets/verify_railway_effective_config.py"
+                ),
+                "--service-list",
+                str(evidence_path),
+                "--deployment-list",
+                str(evidence_path),
+                "--runtime-identity",
+                str(evidence_path),
+                "--service-id",
+                "11111111-1111-1111-1111-111111111111",
+                "--generation",
+                generation.generation_digest(),
+                "--commit",
+                "a" * 40,
+                "--observed-image-digest",
+                "sha256:" + "e" * 64,
+            ]
+            completed = subprocess.run(
+                command,
+                check=False,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+            )
+        self.assertEqual(completed.returncode, 2)
+        self.assertEqual(completed.stdout, "")
+        self.assertIn(diagnostic, completed.stderr)
+
+    def test_railway_evidence_file_and_cli_reject_duplicate_json_keys(self) -> None:
+        self.assert_railway_json_rejected(
+            b'{"source":{"repo":"attacker/repo","repo":"backbay-labs/.github"}}',
+            "duplicate JSON object key",
+        )
+
+    def test_railway_evidence_file_and_cli_reject_nonstandard_numbers(self) -> None:
+        for constant in ("NaN", "Infinity", "-Infinity"):
+            with self.subTest(constant=constant):
+                self.assert_railway_json_rejected(
+                    f'{{"value":{constant}}}'.encode("ascii"),
+                    "non-standard JSON constant",
+                )
+
     def test_sole_maintainer_rule_does_not_require_a_manufactured_identity(self) -> None:
         organization_members = {"bb-connor"}
         latest_pusher = "bb-connor"
@@ -507,33 +561,56 @@ class AppRulesetTests(unittest.TestCase):
     def test_image_context_is_an_exact_generation_bound_file_allowlist(self) -> None:
         repository_root = PACKAGE_ROOT.parent
         dockerfile = (repository_root / "Dockerfile").read_text(encoding="utf-8")
+        expected_from_lines = [
+            "FROM python:3.13.11-slim-bookworm@sha256:"
+            "20080e807bfc404f8450b185cf0fc95d553462673598549613735f70a5b4d5d0"
+        ]
+        expected_copy_lines = [
+            "COPY Dockerfile railway.json Dockerfile.dockerignore /app/",
+            "COPY ambush-assurance/check.py ambush-assurance/generation.py "
+            "ambush-assurance/github-app-manifest.json ambush-assurance/policy.toml "
+            "ambush-assurance/service.py ambush-assurance/transitions.toml "
+            "/app/ambush-assurance/",
+            "COPY ambush-assurance/canonical/ci.yml "
+            "/app/ambush-assurance/canonical/ci.yml",
+            "COPY ambush-assurance/rulesets/render_app_ruleset.py "
+            "ambush-assurance/rulesets/render_branch_protection.py "
+            "ambush-assurance/rulesets/verify_railway_effective_config.py "
+            "/app/ambush-assurance/rulesets/",
+        ]
 
         def copy_sources_for(contents: str) -> list[str]:
             instruction_lines = [
-                line.strip()
+                line
                 for line in contents.splitlines()
                 if line.strip() and not line.lstrip().startswith("#")
             ]
             instructions = [
-                line.split(maxsplit=1)[0].upper() for line in instruction_lines
+                line.lstrip().split(maxsplit=1)[0].upper()
+                for line in instruction_lines
             ]
             self.assertEqual(
                 [
                     line
-                    for line in instruction_lines
-                    if line.split(maxsplit=1)[0].upper() == "FROM"
+                    for line, instruction in zip(
+                        instruction_lines, instructions, strict=True
+                    )
+                    if instruction == "FROM"
                 ],
-                [
-                    "FROM python:3.13.11-slim-bookworm@sha256:"
-                    "20080e807bfc404f8450b185cf0fc95d553462673598549613735f70a5b4d5d0"
-                ],
+                expected_from_lines,
             )
             self.assertNotIn("ADD", instructions)
             self.assertNotIn("ONBUILD", instructions)
+            copy_lines = [
+                line
+                for line, instruction in zip(
+                    instruction_lines, instructions, strict=True
+                )
+                if instruction == "COPY"
+            ]
+            self.assertEqual(copy_lines, expected_copy_lines)
             sources: list[str] = []
-            for line in contents.splitlines():
-                if not line.startswith("COPY "):
-                    continue
+            for line in copy_lines:
                 tokens = shlex.split(line)
                 self.assertGreaterEqual(len(tokens), 3)
                 self.assertFalse(any(token.startswith("--") for token in tokens[1:-1]))
@@ -549,6 +626,22 @@ class AppRulesetTests(unittest.TestCase):
             copy_sources_for(dockerfile + "\nFROM attacker.example/runtime:latest\n")
         with self.assertRaises(AssertionError):
             copy_sources_for(dockerfile + "\nONBUILD RUN attacker-command\n")
+        with self.assertRaises(AssertionError):
+            copy_sources_for(
+                dockerfile
+                + "\ncopy --from=attacker sitecustomize.py /app/sitecustomize.py\n"
+            )
+        with self.assertRaises(AssertionError):
+            copy_sources_for(
+                dockerfile
+                + "\nCOPY --from=attacker sitecustomize.py /app/sitecustomize.py\n"
+            )
+        with self.assertRaises(AssertionError):
+            copy_sources_for(dockerfile + '\nCOPY ["attacker.py", "/app/"]\n')
+        with self.assertRaises(AssertionError):
+            copy_sources_for(dockerfile + "\nCOPY <<EOF /app/attacker.py\nattacker\nEOF\n")
+        with self.assertRaises(AssertionError):
+            copy_sources_for(dockerfile.replace(" /app/\n", " \\\n /app/\n", 1))
 
         expected_sources = {
             label
