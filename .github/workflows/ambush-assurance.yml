@@ -1,0 +1,74 @@
+name: Ambush externally anchored assurance
+
+on:
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  external-assurance:
+    name: ambush-external-assurance
+    if: ${{ github.event.repository.id == 1205258890 }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+
+    env:
+      BASE_SHA: ${{ github.event.pull_request.base.sha }}
+      CANDIDATE_SHA: ${{ github.sha }}
+      PR_NUMBER: ${{ github.event.pull_request.number }}
+      PYTHONSAFEPATH: "1"
+      PYTHONDONTWRITEBYTECODE: "1"
+
+    defaults:
+      run:
+        shell: bash --noprofile --norc -euo pipefail {0}
+
+    steps:
+      - name: Checkout pinned policy source
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          repository: backbay-labs/.github
+          ref: ${{ github.workflow_sha }}
+          path: policy
+          fetch-depth: 1
+          persist-credentials: false
+          submodules: false
+          lfs: false
+
+      - name: Checkout exact approved base
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          repository: backbay-labs/ambush
+          ref: ${{ github.event.pull_request.base.sha }}
+          path: base
+          fetch-depth: 1
+          persist-credentials: false
+          submodules: false
+          lfs: false
+
+      - name: Checkout proposed merge as untrusted data
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          repository: backbay-labs/ambush
+          ref: refs/pull/${{ github.event.pull_request.number }}/merge
+          path: candidate
+          fetch-depth: 1
+          persist-credentials: false
+          submodules: false
+          lfs: false
+
+      - name: Verify pinned policy checkout
+        run: test "$(git -C policy rev-parse HEAD)" = "$GITHUB_WORKFLOW_SHA"
+
+      - name: Verify externally anchored semantic monotonicity
+        run: |
+          /usr/bin/python3 policy/ambush-assurance/check.py \
+            --policy policy/ambush-assurance/policy.toml \
+            --transitions policy/ambush-assurance/transitions.toml \
+            --repository-id 1205258890 \
+            --pull-request "$PR_NUMBER" \
+            --base-repository base \
+            --base-revision "$BASE_SHA" \
+            --candidate-repository candidate \
+            --candidate-revision "$CANDIDATE_SHA"

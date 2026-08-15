@@ -1,0 +1,5 @@
+# Non-monotonic changes require a short-lived record merged in this trusted
+# repository before the matching Ambush pull request can pass.  Keep this file
+# empty during normal additive work.  See README.md for the exact record shape.
+
+schema_version = 1

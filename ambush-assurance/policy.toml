@@ -1,0 +1,111 @@
+# External semantic floor for backbay-labs/ambush.  Stable IDs are anchored;
+# function bodies, paths, line numbers, and source digests deliberately are not.
+
+schema_version = 1
+repository = "backbay-labs/ambush"
+repository_id = 1205258890
+
+[artifacts]
+mapping = "docs/assurance/MAPPING.md"
+universe = "docs/assurance/universe.toml"
+negative_registry = "docs/assurance/negative-registry.toml"
+omissions = "docs/assurance/omissions.toml"
+
+[protection]
+protected_prefixes = [
+  ".github/workflows",
+  "docs/assurance",
+  "tools/check-mapping.sh",
+  "tools/check-negative-registry.sh",
+]
+reserved_check_contexts = ["ambush-external-assurance"]
+
+[minimum]
+invariants = [
+  "POLICY-EMPTY-RULESET-DENIES",
+  "POLICY-RULE-TIME-WINDOW",
+  "POLICY-RULE-AGENT-RATE-LIMIT",
+  "POLICY-CONFIGURED-DENY-RULE",
+  "POLICY-NULL-EVIDENCE-REFUSED",
+  "POLICY-ACTION-TARGETS-NONEMPTY",
+  "POLICY-DESTRUCTIVE-MIN-SEVERITY",
+  "POLICY-DEPLOY-DECOY-MIN-SEVERITY",
+  "POLICY-SCOPE-RATE-LIMIT",
+  "POLICY-DESTRUCTIVE-HUMAN-GATE",
+  "RESPONSE-TTL-STRICTLY-POSITIVE",
+  "RESPONSE-LEASE-BOUNDED",
+  "RESPONSE-STORED-LEASE-SCHEMA-KNOWN",
+  "RESPONSE-STORED-LEASE-BOUNDED",
+  "RESPONSE-MEMORY-DUPLICATE-LEASE-REFUSED",
+  "RESPONSE-MEMORY-CLOSE-UNKNOWN-LEASE-REFUSED",
+  "RESPONSE-FILE-DUPLICATE-LEASE-REFUSED",
+  "RESPONSE-FILE-CLOSE-UNKNOWN-LEASE-REFUSED",
+  "RESPONSE-IRREVERSIBLE-INVERSE-REFUSED",
+  "RESPONSE-UNMAPPED-INVERSE-REFUSED",
+  "RESPONSE-EMPTY-ROLLBACK-NOT-SUCCESS",
+  "RESPONSE-ENFORCED-SIMULATION-NOT-SUCCESS",
+  "RESPONSE-PARTIAL-ROLLBACK-NOT-SUCCESS",
+  "RESPONSE-ROLLBACK-REQUIRES-STEPS",
+  "RESPONSE-SANDBOX-NEVER-REVERSES",
+  "RUNTIME-GOVERNED-ACTION-REQUIRES-ADMISSION",
+  "RUNTIME-POLICY-ERROR-BLOCKS-EXECUTION",
+  "RUNTIME-DENY-BLOCKS-EXECUTION",
+  "RUNTIME-HUMAN-GATE-BLOCKS-LIVE",
+  "RUNTIME-GUARD-REJECTION-BLOCKS-EXECUTION",
+  "RUNTIME-CONTAINMENT-NEEDS-STORE",
+  "RUNTIME-CONTAINMENT-PREVIEW-REQUIRED",
+  "RUNTIME-LEASE-ISSUE-ERROR-BLOCKS-EXECUTION",
+  "RUNTIME-EXPIRED-LEASE-REFUSED",
+  "RUNTIME-ADAPTER-ERROR-NOT-SUCCESS",
+  "RUNTIME-FAILED-RECEIPT-NOT-SUCCESS",
+  "RUNTIME-RELEASE-ATTESTATION-REQUIRED",
+  "RUNTIME-RELEASE-ATTESTATION-WELL-FORMED",
+  "RUNTIME-RELEASE-SIGNATURE-VALID",
+  "RUNTIME-RELEASE-SUBJECT-BOUND",
+  "RUNTIME-RELEASE-SIGNER-TRUSTED",
+  "RUNTIME-FAILED-ROLLBACK-KEEPS-LEASE",
+  "SPINE-ENVELOPE-ISSUER-FIELD-REQUIRED",
+  "SPINE-ENVELOPE-SIGNATURE-FIELD-REQUIRED",
+  "SPINE-ENVELOPE-HASH-FIELD-REQUIRED",
+  "SPINE-ENVELOPE-ISSUER-KEY-VALID",
+  "SPINE-ENVELOPE-SIGNATURE-WELL-FORMED",
+  "SPINE-ENVELOPE-HASH-BOUND",
+  "SPINE-ENVELOPE-SIGNATURE-VALID",
+  "SPINE-CHAIN-ISSUER-FIELD-REQUIRED",
+  "SPINE-CHAIN-SEQ-FIELD-REQUIRED",
+  "SPINE-CHAIN-PREV-FIELD-REQUIRED",
+  "SPINE-CHAIN-PREV-TYPE-VALID",
+  "SPINE-CHAIN-FIRST-SEQ",
+  "SPINE-CHAIN-FIRST-PREV-NULL",
+  "SPINE-CHAIN-ISSUER-BOUND",
+  "SPINE-CHAIN-HEAD-NOT-OVERFLOWED",
+  "SPINE-CHAIN-SEQ-MONOTONIC",
+  "SPINE-CHAIN-PREV-HASH-BOUND",
+]
+omissions = [
+  "OMIT-RESPONSE-DISPATCH-CONSTRUCTION",
+  "OMIT-RESPONSE-DISPATCH-DELEGATION",
+  "OMIT-RUNTIME-NONCONTAINMENT-BYPASS",
+  "OMIT-RUNTIME-POSTACTION-LEASE-PERSISTENCE",
+  "OMIT-RUNTIME-RELEASE-CANONICALIZATION-UNREACHABLE",
+]
+
+# This pin records the reviewed Phase 285 bytes. The current Ambush workflow
+# still runs both gates inside `panic-contract` and therefore deliberately does
+# not satisfy the two distinct job names below. Activation requires a reviewed
+# Ambush topology split, followed by a `.github` PR that updates workflow_sha256
+# to those exact final bytes. Script hashes change only through the same
+# external review path.
+[execution]
+workflow_path = ".github/workflows/ci.yml"
+workflow_sha256 = "7e880a0c7eeec71da6d37f19589d30f7095990db08198198e047d3c19fe92d4c"
+mapping_script_path = "tools/check-mapping.sh"
+mapping_script_sha256 = "ef84337e1c46b418951a2b2f085e7cbec911c9c4e65b9e0eef0c84925586c6c3"
+mapping_job_name = "mapping-contract"
+mapping_command = "tools/check-mapping.sh"
+mapping_shell = "/usr/bin/env -i PATH=/usr/bin:/bin:/usr/sbin:/sbin /bin/bash --noprofile --norc -e -o pipefail {0}"
+negative_script_path = "tools/check-negative-registry.sh"
+negative_script_sha256 = "9ad402a3a5031f1d67686633d0804cab48dee17ff5766e5c264d0381b7fe4723"
+negative_job_name = "negative-registry-contract"
+negative_command = "tools/check-negative-registry.sh"
+negative_shell = "/usr/bin/env -i PATH=/usr/bin:/bin:/usr/sbin:/sbin /bin/bash --noprofile --norc -e -o pipefail {0}"

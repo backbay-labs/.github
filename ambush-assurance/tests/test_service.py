@@ -1,0 +1,832 @@
+from __future__ import annotations
+
+import base64
+import contextlib
+import hashlib
+import hmac
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+import json
+import io
+from pathlib import Path
+import shutil
+import subprocess
+import sys
+import tempfile
+import threading
+import unittest
+from unittest import mock
+import urllib.parse
+import urllib.request
+
+
+PACKAGE_ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(PACKAGE_ROOT))
+import service  # noqa: E402
+
+
+INVARIANT_A = "POLICY-ALPHA-DENIES"
+INVARIANT_B = "RUNTIME-BETA-REFUSES"
+OMISSION_A = "OMIT-RUNTIME-ALPHA-NONDECISION"
+BASE_SHA = "a" * 40
+HEAD_SHA = "b" * 40
+APP_ID = 4242
+WEBHOOK_SECRET = b"fixture-webhook-secret"
+MAPPING_SCRIPT = b"#!/bin/sh\nexit 0\n"
+NEGATIVE_SCRIPT = b"#!/bin/sh\nexit 0\n"
+PINNED_SHELL = (
+    "/usr/bin/env -i PATH=/usr/bin:/bin:/usr/sbin:/sbin /bin/bash "
+    "--noprofile --norc -e -o pipefail {0}"
+)
+CI_WORKFLOW = (
+    b"name: CI\non: [pull_request]\njobs:\n"
+    b"  mapping-contract:\n    runs-on: ubuntu-24.04\n    steps:\n"
+    b"      - name: Checkout\n"
+    b"        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1\n"
+    b"        with:\n          persist-credentials: false\n"
+    b"      - name: Mapping gate\n"
+    + f"        shell: {PINNED_SHELL}\n".encode()
+    + b"        run: tools/check-mapping.sh\n"
+    b"  negative-registry-contract:\n    runs-on: ubuntu-24.04\n    steps:\n"
+    b"      - name: Checkout\n"
+    b"        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1\n"
+    b"        with:\n          persist-credentials: false\n"
+    b"      - name: Negative registry gate\n"
+    + f"        shell: {PINNED_SHELL}\n".encode()
+    + b"        run: tools/check-negative-registry.sh\n"
+)
+TEST_RSA_PRIVATE_KEY = b"""-----BEGIN RSA PRIVATE KEY-----
+MIIEpAIBAAKCAQEAimN7kISkJg3n5ggSSShPF7+VJwIiZV/b5nXcj/KuPFzeIsB6
+P4ebkBFfBAW7iLLyCUinF+D7AQoXaRBHcaAoFZLMGhXvkY7u2ZxbNzXy2P7EJpqW
+YprpJMlrTchjaeo0PdUkzODcdVwGCVEwPFgO4pqpfbgxzEcGCguepCjfeVi1Otdx
+wxTkPNQx+VKHAAQVUNrUKF/YV8qkrvXhPE3XZiHleDm03+IqZeG3LuYzjtChj44a
+Ve33S2X3YqBFDD6/oV/4b5v8ZrUnvJsaPv5tPxDjMiroPLCWyqjrWXGyjQEKaday
+1fnIWkgXgkV5qe1PNULqlGK4jqfVn//nODKZyQIDAQABAoIBAAUqLBADUUR9z54r
+RjJug5AndWOyrdGye4ic9LW3GQdV8HDj1dQl5ZmBenYyGBMEmamcyWan3fpGlAPW
+6JGuKFzQwRcGo02fg9zBe/qCJA1y6aNmsM7eiO23ai6pmEM5S0iU+jX+vN+Q5wVF
+P0t7Plf47XMskwg0jN5GW331LAzxY2jkFfUwhUwDUj933yrlN+fw9icU/WTxfyQ5
+XGWS42tmp0pzw00G7ELabfGVDC/9JS2TIlWpHwQdK/i8/BISoqyRHGQ3cGo6ozLX
+kTzHyfy96hhWGy2WbIKaIX1/vOXgj6Z9pNneODtD4zDGjfQa0FPcRe1HDkR6iKmA
+iUPNU1ECgYEAwe9GR1kZXI/CVk/7cTCIdzxtgilDXI7jJsG4OFRxABEYyBNyMdap
+5ea7zTWFfSS0DJL9UCVkOq/jDGzA6gyNX+KnZO9lyX3dze27PPCXPqLdIzCXQw5i
+BQGwZVB850lmGi2RpOX+bEd1FsD/R/4usF9lce0nyR8o3DhQ82eMqlECgYEAtq1q
+y5V8kk8orJIa2UkaiM2EPtMzuMyKLFsPuZSi7Bqwks4HStozil8gY06XBOJP2dIa
+mu2fMBhK+lsTdbwmDP+Y4TvAb5JybyYms7RRnnf/fIXNGvms5w8YaS+X5o6JjELH
+0zSYnCTQeCzHoPrHWqPty5iDbMT9W1esx2AEofkCgYEAjRD2ZvmpmAm+C7icJqZt
+7YWYBoDrTc1l75Aj512M4MaO5yI2A4ipBuECJG/VDMWA7lCRUBYSxRmhpy0IWncM
+8v1UU/hLavhSOfO+KcK70UT4ZBt5O76fkBK9c8TLRhW+3jXdZjwiCDMmOYnjZ0O+
+RG7vxKIEOaifuSiBwbvFtzECgYA6fOWfjxoWYh/cuN69yQkk2eBImSiLN3nZ38H2
+Ih/TxmvYZPyyu5Aa8oAVK5lwp+D3Fa0NA52fMXf4FmbxoC7ypHdXTeE8F8Bp0+Y6
+TTaArVzwiopz45K3W/7t1p4k5Ggnr035UnK2M5dHktbLtN9VJv1A3XDex2dy8mxQ
+XW6+SQKBgQCznBetNAvTBa9/4M9rNzFMYIQgdLcTSk4ECiAdwVKjNvWBAhx3kwUe
+0le4Um8vuBDFR38XVE+2mo1FYNa6PRPYJtIu6gKmmUD/E8whckgVTXtqlCVWPIwB
++T/WxyNkyMAMtD98oJVPZtxzNgwU84pTwpx2gHJ4vuApZVC112FgIw==
+-----END RSA PRIVATE KEY-----
+"""
+
+
+def _toml_array(values: set[str]) -> str:
+    return "[" + ", ".join(json.dumps(value) for value in sorted(values)) + "]"
+
+
+def _semantic_files(invariants: set[str], omissions: set[str]) -> dict[str, bytes]:
+    rows = "\n".join(f"| `{identifier}` | fixture |" for identifier in sorted(invariants))
+    mapping = "# Map\n\n| Invariant | Meaning |\n| --- | --- |\n" + rows + "\n"
+    registry = "schema_version = 1\n" + "".join(
+        f"\n[[entry]]\ninvariant = {json.dumps(identifier)}\n" for identifier in sorted(invariants)
+    )
+    omission_document = "schema_version = 1\n" + "".join(
+        f"\n[[omission]]\nid = {json.dumps(identifier)}\n"
+        'owner = "fixture"\nreason = "fixture"\nclearing_condition = "fixture"\n'
+        for identifier in sorted(omissions)
+    )
+    universe = (
+        "schema_version = 1\n"
+        f"invariant_count = {len(invariants)}\n"
+        f"omission_count = {len(omissions)}\n"
+        f"required_invariants = {_toml_array(invariants)}\n"
+        f"required_omissions = {_toml_array(omissions)}\n"
+    )
+    return {
+        "docs/assurance/MAPPING.md": mapping.encode(),
+        "docs/assurance/negative-registry.toml": registry.encode(),
+        "docs/assurance/omissions.toml": omission_document.encode(),
+        "docs/assurance/universe.toml": universe.encode(),
+        "tools/check-mapping.sh": MAPPING_SCRIPT,
+        "tools/check-negative-registry.sh": NEGATIVE_SCRIPT,
+        ".github/workflows/ci.yml": CI_WORKFLOW,
+    }
+
+
+class FakeGitHubState:
+    def __init__(self) -> None:
+        self.requests: list[tuple[str, str, dict[str, object] | None]] = []
+        self.blobs: dict[str, bytes] = {}
+        self.trees: dict[str, dict[str, object]] = {}
+        self.commit_trees: dict[str, str] = {}
+        self.checks: list[dict[str, object]] = []
+        self.next_check_id = 1000
+        self.current_base = BASE_SHA
+        self.current_head = HEAD_SHA
+        self.current_ref = "main"
+        self.current_state = "open"
+        self.jobs: list[dict[str, object]] = [
+            {"id": 1, "name": "mapping-contract", "status": "completed", "conclusion": "success"},
+            {
+                "id": 2,
+                "name": "negative-registry-contract",
+                "status": "completed",
+                "conclusion": "success",
+            },
+        ]
+
+    def add_tree(self, revision: str, files: dict[str, bytes]) -> None:
+        tree: list[dict[str, object]] = []
+        for path, contents in sorted(files.items()):
+            object_id = hashlib.sha1(b"blob " + str(len(contents)).encode() + b"\0" + contents).hexdigest()
+            self.blobs[object_id] = contents
+            mode = "100755" if path in {
+                "tools/check-mapping.sh",
+                "tools/check-negative-registry.sh",
+            } else "100644"
+            tree.append(
+                {"path": path, "mode": mode, "type": "blob", "sha": object_id, "size": len(contents)}
+            )
+        tree_sha = hashlib.sha1(revision.encode()).hexdigest()
+        self.commit_trees[revision] = tree_sha
+        self.trees[tree_sha] = {"sha": tree_sha, "tree": tree, "truncated": False}
+
+
+class FakeGitHubHandler(BaseHTTPRequestHandler):
+    @property
+    def state(self) -> FakeGitHubState:
+        return self.server.state  # type: ignore[attr-defined,no-any-return]
+
+    def _body(self) -> dict[str, object] | None:
+        length = int(self.headers.get("Content-Length", "0"))
+        raw = self.rfile.read(length)
+        return json.loads(raw) if raw else None
+
+    def _send(self, status: int, document: dict[str, object]) -> None:
+        raw = json.dumps(document).encode()
+        self.send_response(status)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(raw)))
+        self.end_headers()
+        self.wfile.write(raw)
+
+    def _dispatch(self, method: str) -> None:
+        body = self._body()
+        parsed = urllib.parse.urlparse(self.path)
+        path = parsed.path
+        self.state.requests.append((method, self.path, body))
+        if method == "POST" and path == "/app/installations/99/access_tokens":
+            self._send(201, {"token": "installation-token", "expires_at": "2099-01-01T00:00:00Z"})
+            return
+        if self.headers.get("Authorization") != "Bearer installation-token":
+            self._send(401, {"message": "wrong installation token"})
+            return
+        if method == "GET" and path == "/repos/backbay-labs/ambush/pulls/17":
+            self._send(
+                200,
+                {
+                    "state": self.state.current_state,
+                    "base": {
+                        "sha": self.state.current_base,
+                        "ref": self.state.current_ref,
+                        "repo": {"id": service.REPOSITORY_ID},
+                    },
+                    "head": {"sha": self.state.current_head},
+                },
+            )
+            return
+        commit_prefix = "/repos/backbay-labs/ambush/git/commits/"
+        if method == "GET" and path.startswith(commit_prefix):
+            revision = path.removeprefix(commit_prefix)
+            tree_sha = self.state.commit_trees.get(revision)
+            if tree_sha is None:
+                self._send(404, {"message": "commit not found"})
+            else:
+                self._send(200, {"sha": revision, "tree": {"sha": tree_sha}})
+            return
+        tree_prefix = "/repos/backbay-labs/ambush/git/trees/"
+        if method == "GET" and path.startswith(tree_prefix):
+            revision = path.removeprefix(tree_prefix)
+            document = self.state.trees.get(revision)
+            if document is None:
+                self._send(404, {"message": "tree not found"})
+            else:
+                self._send(200, document)
+            return
+        blob_prefix = "/repos/backbay-labs/ambush/git/blobs/"
+        if method == "GET" and path.startswith(blob_prefix):
+            object_id = path.removeprefix(blob_prefix)
+            contents = self.state.blobs.get(object_id)
+            if contents is None:
+                self._send(404, {"message": "blob not found"})
+            else:
+                self._send(
+                    200,
+                    {
+                        "sha": object_id,
+                        "encoding": "base64",
+                        "content": base64.b64encode(contents).decode(),
+                        "size": len(contents),
+                    },
+                )
+            return
+        if (
+            method == "GET"
+            and path.startswith("/repos/backbay-labs/ambush/commits/")
+            and path.endswith("/check-runs")
+        ):
+            head_sha = path.split("/")[-2]
+            checks = [check for check in self.state.checks if check.get("head_sha") == head_sha]
+            self._send(200, {"total_count": len(checks), "check_runs": checks})
+            return
+        if method == "GET" and path == "/repos/backbay-labs/ambush/actions/runs/777/jobs":
+            self._send(200, {"total_count": len(self.state.jobs), "jobs": self.state.jobs})
+            return
+        if method == "POST" and path == "/repos/backbay-labs/ambush/check-runs":
+            assert body is not None
+            created = dict(body)
+            created["id"] = self.state.next_check_id
+            created["app"] = {"id": APP_ID}
+            self.state.next_check_id += 1
+            self.state.checks.append(created)
+            self._send(201, created)
+            return
+        check_prefix = "/repos/backbay-labs/ambush/check-runs/"
+        if method == "PATCH" and path.startswith(check_prefix):
+            check_id = int(path.removeprefix(check_prefix))
+            for check in self.state.checks:
+                if check.get("id") == check_id:
+                    assert body is not None
+                    check.update(body)
+                    self._send(200, check)
+                    return
+            self._send(404, {"message": "check not found"})
+            return
+        self._send(404, {"message": f"unhandled {method} {path}"})
+
+    def do_GET(self) -> None:  # noqa: N802
+        self._dispatch("GET")
+
+    def do_POST(self) -> None:  # noqa: N802
+        self._dispatch("POST")
+
+    def do_PATCH(self) -> None:  # noqa: N802
+        self._dispatch("PATCH")
+
+    def log_message(self, format_string: str, *arguments: object) -> None:
+        pass
+
+
+class ServiceIntegrationTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self.temporary = tempfile.TemporaryDirectory()
+        root = Path(self.temporary.name)
+        self.policy = root / "policy.toml"
+        self.transitions = root / "transitions.toml"
+        self.policy.write_text(
+            "schema_version = 1\n"
+            'repository = "backbay-labs/ambush"\n'
+            "repository_id = 1205258890\n\n"
+            "[artifacts]\n"
+            'mapping = "docs/assurance/MAPPING.md"\n'
+            'universe = "docs/assurance/universe.toml"\n'
+            'negative_registry = "docs/assurance/negative-registry.toml"\n'
+            'omissions = "docs/assurance/omissions.toml"\n\n'
+            "[protection]\n"
+            'protected_prefixes = [".github/workflows", "docs/assurance", '
+            '"tools/check-mapping.sh", "tools/check-negative-registry.sh"]\n'
+            'reserved_check_contexts = ["ambush-external-assurance"]\n\n'
+            "[minimum]\n"
+            f"invariants = {_toml_array({INVARIANT_A, INVARIANT_B})}\n"
+            f"omissions = {_toml_array({OMISSION_A})}\n\n"
+            "[execution]\n"
+            'workflow_path = ".github/workflows/ci.yml"\n'
+            f'workflow_sha256 = "{hashlib.sha256(CI_WORKFLOW).hexdigest()}"\n'
+            'mapping_script_path = "tools/check-mapping.sh"\n'
+            f'mapping_script_sha256 = "{hashlib.sha256(MAPPING_SCRIPT).hexdigest()}"\n'
+            'mapping_job_name = "mapping-contract"\n'
+            'mapping_command = "tools/check-mapping.sh"\n'
+            f'mapping_shell = {json.dumps(PINNED_SHELL)}\n'
+            'negative_script_path = "tools/check-negative-registry.sh"\n'
+            f'negative_script_sha256 = "{hashlib.sha256(NEGATIVE_SCRIPT).hexdigest()}"\n'
+            'negative_job_name = "negative-registry-contract"\n'
+            'negative_command = "tools/check-negative-registry.sh"\n'
+            f'negative_shell = {json.dumps(PINNED_SHELL)}\n',
+            encoding="utf-8",
+        )
+        self.transitions.write_text("schema_version = 1\n", encoding="utf-8")
+        self.state = FakeGitHubState()
+        base_files = _semantic_files({INVARIANT_A, INVARIANT_B}, {OMISSION_A})
+        self.state.add_tree(BASE_SHA, base_files)
+        self.state.add_tree(HEAD_SHA, dict(base_files))
+        self.server = ThreadingHTTPServer(("127.0.0.1", 0), FakeGitHubHandler)
+        self.server.state = self.state  # type: ignore[attr-defined]
+        self.thread = threading.Thread(target=self.server.serve_forever, daemon=True)
+        self.thread.start()
+        api_url = f"http://127.0.0.1:{self.server.server_address[1]}"
+        self.config = service.Config(
+            app_id=APP_ID,
+            webhook_secret=WEBHOOK_SECRET,
+            private_key_pem=b"test key is patched",
+            api_url=api_url,
+            policy_path=self.policy,
+            transitions_path=self.transitions,
+            port=0,
+        )
+        self.jwt_patch = mock.patch.object(service, "create_app_jwt", return_value="test.jwt.signature")
+        self.jwt_patch.start()
+        self.application = service.WebhookApplication(self.config)
+
+    def tearDown(self) -> None:
+        self.jwt_patch.stop()
+        self.server.shutdown()
+        self.server.server_close()
+        self.thread.join(timeout=5)
+        self.temporary.cleanup()
+
+    def payload(self, **changes: object) -> bytes:
+        document: dict[str, object] = {
+            "action": "synchronize",
+            "number": 17,
+            "repository": {"id": service.REPOSITORY_ID, "full_name": service.REPOSITORY},
+            "installation": {"id": 99},
+            "pull_request": {
+                "base": {"sha": BASE_SHA, "ref": "main", "repo": {"id": service.REPOSITORY_ID}},
+                "head": {"sha": HEAD_SHA, "repo": {"id": 222}},
+            },
+        }
+        document.update(changes)
+        return json.dumps(document, separators=(",", ":")).encode()
+
+    def workflow_payload(
+        self,
+        *,
+        head_sha: str = HEAD_SHA,
+        base_sha: str = BASE_SHA,
+        path: str = ".github/workflows/ci.yml",
+        event: str = "pull_request",
+        conclusion: str = "success",
+        **changes: object,
+    ) -> bytes:
+        document: dict[str, object] = {
+            "action": "completed",
+            "repository": {"id": service.REPOSITORY_ID, "full_name": service.REPOSITORY},
+            "installation": {"id": 99},
+            "workflow_run": {
+                "id": 777,
+                "path": path,
+                "event": event,
+                "status": "completed",
+                "conclusion": conclusion,
+                "head_sha": head_sha,
+                "pull_requests": [
+                    {
+                        "number": 17,
+                        "base": {
+                            "sha": base_sha,
+                            "ref": "main",
+                            "repo": {"id": service.REPOSITORY_ID},
+                        },
+                        "head": {"sha": head_sha, "repo": {"id": 222}},
+                    }
+                ],
+            },
+        }
+        document.update(changes)
+        return json.dumps(document, separators=(",", ":")).encode()
+
+    def headers(self, body: bytes, **changes: str) -> dict[str, str]:
+        result = {
+            "x-hub-signature-256": "sha256=" + hmac.new(WEBHOOK_SECRET, body, hashlib.sha256).hexdigest(),
+            "x-github-event": "pull_request",
+            "x-github-delivery": "delivery-1",
+        }
+        result.update(changes)
+        return result
+
+    def handle(self, body: bytes | None = None, headers: dict[str, str] | None = None):
+        actual_body = body or self.payload()
+        return self.application.handle_webhook(headers or self.headers(actual_body), actual_body)
+
+    def handle_workflow(self, body: bytes | None = None):
+        actual_body = body or self.workflow_payload()
+        headers = self.headers(actual_body, **{"x-github-event": "workflow_run"})
+        return self.application.handle_webhook(headers, actual_body)
+
+    def app_checks(self) -> list[dict[str, object]]:
+        return [check for check in self.state.checks if check.get("app") == {"id": APP_ID}]
+
+    def test_pull_request_static_proof_leaves_exact_head_in_progress(self) -> None:
+        stdout = io.StringIO()
+        stderr = io.StringIO()
+        with contextlib.redirect_stdout(stdout), contextlib.redirect_stderr(stderr):
+            status, response = self.handle()
+
+        self.assertEqual((status, response["status"]), (200, "in_progress"))
+        [check] = self.app_checks()
+        self.assertEqual(check["head_sha"], HEAD_SHA)
+        self.assertEqual(check["name"], service.CHECK_NAME)
+        self.assertEqual(check["status"], "in_progress")
+        self.assertNotIn("conclusion", check)
+        self.assertNotIn(INVARIANT_A, check["output"]["summary"])
+        self.assertNotIn(INVARIANT_B, check["output"]["summary"])
+        token_request = self.state.requests[0]
+        self.assertEqual(token_request[:2], ("POST", "/app/installations/99/access_tokens"))
+        self.assertEqual(
+            token_request[2],
+            {
+                "repositories": ["ambush"],
+                "permissions": {
+                    "actions": "read",
+                    "checks": "write",
+                    "contents": "read",
+                    "pull_requests": "read",
+                },
+            },
+        )
+        captured = stdout.getvalue() + stderr.getvalue() + json.dumps(response)
+        self.assertNotIn("installation-token", captured)
+        self.assertNotIn("test.jwt.signature", captured)
+        self.assertNotIn("test key is patched", captured)
+
+    def test_invalid_signature_is_rejected_without_github_requests(self) -> None:
+        body = self.payload()
+        headers = self.headers(body, **{"x-hub-signature-256": "sha256=" + "0" * 64})
+
+        status, _ = self.handle(body, headers)
+
+        self.assertEqual(status, 401)
+        self.assertEqual(self.state.requests, [])
+
+    def test_repo_event_action_and_base_ref_are_bound_before_authentication(self) -> None:
+        cases = [
+            (self.payload(repository={"id": 7, "full_name": "attacker/ambush"}), None),
+            (self.payload(action="closed"), None),
+            (self.payload(), {"x-github-event": "push"}),
+            (
+                self.payload(
+                    pull_request={
+                        "base": {"sha": BASE_SHA, "ref": "other", "repo": {"id": service.REPOSITORY_ID}},
+                        "head": {"sha": HEAD_SHA},
+                    }
+                ),
+                None,
+            ),
+        ]
+        for body, changed_headers in cases:
+            with self.subTest(body=body):
+                headers = self.headers(body, **(changed_headers or {}))
+                status, response = self.handle(body, headers)
+                self.assertEqual((status, response["status"]), (202, "ignored"))
+        self.assertEqual(self.state.requests, [])
+
+    def test_stale_head_or_base_event_does_not_create_check(self) -> None:
+        self.state.current_head = "c" * 40
+
+        status, response = self.handle()
+
+        self.assertEqual((status, response["reason"]), (202, "stale-or-closed"))
+        self.assertEqual(self.app_checks(), [])
+
+    def test_duplicate_delivery_updates_one_deterministic_app_check(self) -> None:
+        first = self.handle()
+        second = self.handle()
+
+        self.assertEqual(first[1]["status"], "in_progress")
+        self.assertEqual(second[1]["status"], "in_progress")
+        self.assertEqual(len(self.app_checks()), 1)
+        creates = [request for request in self.state.requests if request[:2] == ("POST", "/repos/backbay-labs/ambush/check-runs")]
+        self.assertEqual(len(creates), 1)
+
+    def test_same_name_actions_check_is_ignored_for_app_owned_upsert(self) -> None:
+        external_id = f"ambush-assurance:{service.REPOSITORY_ID}:17:{BASE_SHA}:{HEAD_SHA}"
+        self.state.checks.append(
+            {
+                "id": 55,
+                "name": service.CHECK_NAME,
+                "external_id": external_id,
+                "head_sha": HEAD_SHA,
+                "app": {"id": 15368},
+                "status": "completed",
+                "conclusion": "success",
+            }
+        )
+
+        status, response = self.handle()
+
+        self.assertEqual((status, response["status"]), (200, "in_progress"))
+        self.assertEqual(len(self.app_checks()), 1)
+        self.assertEqual(self.state.checks[0]["app"], {"id": 15368})
+
+    def test_semantic_removal_writes_failure_check_payload(self) -> None:
+        self.state.add_tree(HEAD_SHA, _semantic_files({INVARIANT_A}, {OMISSION_A}))
+
+        status, response = self.handle()
+
+        self.assertEqual((status, response["conclusion"]), (200, "failure"))
+        [check] = self.app_checks()
+        self.assertEqual(check["status"], "completed")
+        self.assertEqual(check["conclusion"], "failure")
+        self.assertIn("failed closed", check["output"]["title"])
+        self.assertNotIn(INVARIANT_B, check["output"]["summary"])
+
+    def test_truncated_tree_fails_closed_on_exact_head(self) -> None:
+        self.state.trees[self.state.commit_trees[HEAD_SHA]]["truncated"] = True
+
+        status, response = self.handle()
+
+        self.assertEqual((status, response["conclusion"]), (200, "failure"))
+        [check] = self.app_checks()
+        self.assertEqual(check["head_sha"], HEAD_SHA)
+        self.assertEqual(
+            check["output"]["summary"],
+            "Exact base/head bytes did not satisfy the externally anchored assurance policy.",
+        )
+
+    def test_exact_successful_workflow_and_two_jobs_promote_once(self) -> None:
+        self.handle()
+
+        first_status, first = self.handle_workflow()
+        second_status, second = self.handle_workflow()
+
+        self.assertEqual((first_status, first["conclusion"]), (200, "success"))
+        self.assertEqual((second_status, second["conclusion"]), (200, "success"))
+        [check] = self.app_checks()
+        self.assertEqual(check["status"], "completed")
+        self.assertEqual(check["conclusion"], "success")
+        self.assertIn("both distinct required jobs succeeded", check["output"]["summary"])
+        creates = [
+            request
+            for request in self.state.requests
+            if request[:2] == ("POST", "/repos/backbay-labs/ambush/check-runs")
+        ]
+        self.assertEqual(len(creates), 1)
+
+    def test_workflow_run_without_prior_static_pr_check_cannot_create_success(self) -> None:
+        status, response = self.handle_workflow()
+
+        self.assertEqual((status, response["reason"]), (202, "static-check-missing"))
+        self.assertEqual(self.app_checks(), [])
+
+    def test_wrong_workflow_run_event_or_head_cannot_promote_pending_check(self) -> None:
+        self.handle()
+        cases = [
+            self.workflow_payload(path=".github/workflows/forged.yml"),
+            self.workflow_payload(event="push"),
+            self.workflow_payload(head_sha="c" * 40),
+        ]
+
+        for body in cases:
+            with self.subTest(body=body):
+                status, response = self.handle_workflow(body)
+                self.assertEqual((status, response["status"]), (202, "ignored"))
+
+        [check] = self.app_checks()
+        self.assertEqual(check["status"], "in_progress")
+        self.assertNotIn("conclusion", check)
+
+    def test_successful_run_with_missing_duplicate_or_skipped_gate_job_fails(self) -> None:
+        cases = [
+            [self.state.jobs[0]],
+            [self.state.jobs[0], dict(self.state.jobs[0]), self.state.jobs[1]],
+            [self.state.jobs[0], {**self.state.jobs[1], "conclusion": "skipped"}],
+        ]
+        for jobs in cases:
+            with self.subTest(jobs=jobs):
+                self.state.checks.clear()
+                self.handle()
+                self.state.jobs = jobs
+                status, response = self.handle_workflow()
+                self.assertEqual((status, response["conclusion"]), (200, "failure"))
+                [check] = self.app_checks()
+                self.assertEqual(check["conclusion"], "failure")
+
+    def test_exact_workflow_failure_or_cancellation_fails_external_check(self) -> None:
+        for conclusion in ("failure", "cancelled"):
+            with self.subTest(conclusion=conclusion):
+                self.state.checks.clear()
+                self.handle()
+                status, response = self.handle_workflow(
+                    self.workflow_payload(conclusion=conclusion)
+                )
+                self.assertEqual((status, response["conclusion"]), (200, "failure"))
+                [check] = self.app_checks()
+                self.assertEqual(check["conclusion"], "failure")
+
+    def test_synchronize_new_head_invalidates_old_success(self) -> None:
+        self.handle()
+        self.handle_workflow()
+        old_check = self.app_checks()[0]
+        self.assertEqual(old_check["conclusion"], "success")
+
+        new_head = "c" * 40
+        self.state.add_tree(new_head, _semantic_files({INVARIANT_A, INVARIANT_B}, {OMISSION_A}))
+        self.state.current_head = new_head
+        new_payload = self.payload(
+            pull_request={
+                "base": {"sha": BASE_SHA, "ref": "main", "repo": {"id": service.REPOSITORY_ID}},
+                "head": {"sha": new_head, "repo": {"id": 222}},
+            }
+        )
+
+        status, response = self.handle(new_payload, self.headers(new_payload))
+
+        self.assertEqual((status, response["status"]), (200, "in_progress"))
+        self.assertEqual(len(self.app_checks()), 2)
+        new_checks = [check for check in self.app_checks() if check.get("head_sha") == new_head]
+        self.assertEqual(len(new_checks), 1)
+        self.assertEqual(new_checks[0]["status"], "in_progress")
+        self.assertNotIn("conclusion", new_checks[0])
+
+    def test_application_caps_signed_webhook_body_before_github_api(self) -> None:
+        body = b"x" * 33
+        with mock.patch.object(service, "MAX_WEBHOOK_BYTES", 32):
+            status, _ = self.handle(body, self.headers(body))
+
+        self.assertEqual(status, 413)
+        self.assertEqual(self.state.requests, [])
+
+
+class HealthHandlerTests(unittest.TestCase):
+    def test_stdlib_rs256_jwt_has_valid_pkcs1_signature_and_bound_claims(self) -> None:
+        token = service.create_app_jwt(APP_ID, TEST_RSA_PRIVATE_KEY, now=1_800_000_000)
+        encoded_header, encoded_claims, encoded_signature = token.split(".")
+
+        def decode(value: str) -> bytes:
+            return base64.urlsafe_b64decode(value + "=" * (-len(value) % 4))
+
+        self.assertEqual(json.loads(decode(encoded_header)), {"alg": "RS256", "typ": "JWT"})
+        self.assertEqual(
+            json.loads(decode(encoded_claims)),
+            {"exp": 1_800_000_540, "iat": 1_799_999_940, "iss": str(APP_ID)},
+        )
+        modulus, _ = service._decode_private_key(TEST_RSA_PRIVATE_KEY)
+        modulus_bytes = (modulus.bit_length() + 7) // 8
+        recovered = pow(
+            int.from_bytes(decode(encoded_signature), "big"), 65537, modulus
+        ).to_bytes(modulus_bytes, "big")
+        digest_info = bytes.fromhex("3031300d060960864801650304020105000420") + hashlib.sha256(
+            f"{encoded_header}.{encoded_claims}".encode("ascii")
+        ).digest()
+        self.assertTrue(recovered.startswith(b"\x00\x01" + b"\xff" * 8))
+        self.assertTrue(recovered.endswith(b"\x00" + digest_info))
+
+    def test_healthz_is_available_without_github_or_secrets(self) -> None:
+        server = ThreadingHTTPServer(("127.0.0.1", 0), service._Handler)
+        server.application = object()  # type: ignore[attr-defined]
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        try:
+            with urllib.request.urlopen(
+                f"http://127.0.0.1:{server.server_address[1]}/healthz", timeout=5
+            ) as response:
+                self.assertEqual(response.status, 200)
+                self.assertEqual(json.load(response), {"status": "ok"})
+        finally:
+            server.shutdown()
+            server.server_close()
+            thread.join(timeout=5)
+
+        handler_source = (PACKAGE_ROOT / "service.py").read_text(encoding="utf-8")
+        self.assertNotIn("pull_request_target", handler_source)
+        self.assertNotIn("subprocess", handler_source)
+
+    def test_github_api_caps_response_bytes_and_uses_timeout(self) -> None:
+        config = service.Config(
+            app_id=APP_ID,
+            webhook_secret=WEBHOOK_SECRET,
+            private_key_pem=TEST_RSA_PRIVATE_KEY,
+            api_url="https://api.github.invalid",
+            policy_path=Path("policy.toml"),
+            transitions_path=Path("transitions.toml"),
+            port=8080,
+        )
+
+        class OversizedResponse:
+            status = 200
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *arguments: object) -> None:
+                pass
+
+            def read(self, limit: int) -> bytes:
+                self.limit = limit
+                return b"x" * limit
+
+        response = OversizedResponse()
+        with mock.patch.object(service, "MAX_API_BYTES", 32), mock.patch.object(
+            service.urllib.request, "urlopen", return_value=response
+        ) as urlopen:
+            with self.assertRaisesRegex(service.ServiceError, "size limit"):
+                service.GitHubApi(config).request_json("GET", "/meta", token="not-logged")
+
+        self.assertEqual(response.limit, 33)
+        self.assertEqual(urlopen.call_args.kwargs["timeout"], 20)
+
+
+class CryptoDifferentialTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls) -> None:
+        cls.openssl = shutil.which("openssl", path="/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin")
+        if cls.openssl is None:
+            raise unittest.SkipTest("system openssl is unavailable for differential crypto proof")
+        generated = subprocess.run(
+            [cls.openssl, "genpkey", "-algorithm", "RSA", "-pkeyopt", "rsa_keygen_bits:2048"],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            check=True,
+        )
+        cls.pkcs8 = generated.stdout
+        cls.pkcs1 = subprocess.run(
+            [cls.openssl, "pkey", "-traditional"],
+            input=cls.pkcs8,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            check=True,
+        ).stdout
+
+    def assert_openssl_accepts_jwt(self, private_key: bytes) -> None:
+        token = service.create_app_jwt(APP_ID, private_key, now=1_800_000_000)
+        encoded_header, encoded_claims, encoded_signature = token.split(".")
+        signature = base64.urlsafe_b64decode(
+            encoded_signature + "=" * (-len(encoded_signature) % 4)
+        )
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            key_path = root / "key.pem"
+            public_path = root / "public.pem"
+            message_path = root / "message"
+            signature_path = root / "signature"
+            key_path.write_bytes(private_key)
+            message_path.write_bytes(f"{encoded_header}.{encoded_claims}".encode("ascii"))
+            signature_path.write_bytes(signature)
+            subprocess.run(
+                [self.openssl, "pkey", "-in", key_path, "-pubout", "-out", public_path],
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                check=True,
+            )
+            verified = subprocess.run(
+                [
+                    self.openssl,
+                    "dgst",
+                    "-sha256",
+                    "-verify",
+                    public_path,
+                    "-signature",
+                    signature_path,
+                    message_path,
+                ],
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                check=False,
+            )
+        self.assertEqual(verified.returncode, 0, verified.stderr.decode("utf-8", "replace"))
+        self.assertEqual(verified.stdout.strip(), b"Verified OK")
+
+    def test_generated_pkcs1_and_pkcs8_jwts_verify_with_openssl(self) -> None:
+        self.assertTrue(self.pkcs1.startswith(b"-----BEGIN RSA PRIVATE KEY-----"))
+        self.assertTrue(self.pkcs8.startswith(b"-----BEGIN PRIVATE KEY-----"))
+
+        self.assert_openssl_accepts_jwt(self.pkcs1)
+        self.assert_openssl_accepts_jwt(self.pkcs8)
+
+    def test_malformed_der_wrong_algorithm_and_small_rsa_are_rejected(self) -> None:
+        malformed = b"-----BEGIN RSA PRIVATE KEY-----\nAAAA\n-----END RSA PRIVATE KEY-----\n"
+        with self.assertRaises(service.ServiceError):
+            service.create_app_jwt(APP_ID, malformed, now=1_800_000_000)
+
+        ec_key = subprocess.run(
+            [
+                self.openssl,
+                "genpkey",
+                "-algorithm",
+                "EC",
+                "-pkeyopt",
+                "ec_paramgen_curve:prime256v1",
+            ],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            check=True,
+        ).stdout
+        with self.assertRaisesRegex(service.ServiceError, "not RSA"):
+            service.create_app_jwt(APP_ID, ec_key, now=1_800_000_000)
+
+        small_rsa = subprocess.run(
+            [self.openssl, "genpkey", "-algorithm", "RSA", "-pkeyopt", "rsa_keygen_bits:1024"],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            check=True,
+        ).stdout
+        with self.assertRaisesRegex(service.ServiceError, "at least 2048 bits"):
+            service.create_app_jwt(APP_ID, small_rsa, now=1_800_000_000)
+
+
+if __name__ == "__main__":
+    unittest.main()
