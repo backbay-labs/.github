@@ -133,9 +133,10 @@ The branch rule pins the generation-specific required context to this App's
 numeric ID, so an old generation or forged same-name Actions check is
 irrelevant. The generation digest binds exact `policy.toml`, `transitions.toml`,
 `check.py`, `service.py`, `generation.py`, canonical workflow bytes,
-`Dockerfile`, `railway.toml`, and the GitHub App manifest. The Docker image
-copies the deployment files it hashes, so local rendering and deployed context
-derivation use the same bytes.
+`Dockerfile`, `.dockerignore`, `railway.toml`, and the GitHub App manifest. The
+Docker image copies the deployment files it hashes and executes
+`generation_digest()` during the build, so a real ignored/missing generation
+input fails the image build and local rendering matches deployed derivation.
 `Dockerfile` pins the multi-architecture
 Python image index digest, runs as UID/GID 65534, and installs no packages.
 `railway.toml` declares the health check and restart policy.

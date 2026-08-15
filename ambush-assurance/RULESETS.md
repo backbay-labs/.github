@@ -109,8 +109,8 @@ These are future authorized steps, not commands executed by this package:
    `render_app_ruleset.py` emits an integer `integration_id` equal to the
    returned App ID and the exact generation-specific check context derived from
    policy, transitions, verifier, service, generation helper, canonical
-   workflow, Dockerfile, Railway config, and App-manifest bytes; it rejects zero
-   or placeholder IDs.
+   workflow, Dockerfile, Docker ignore rules, Railway config, and App-manifest
+   bytes; it rejects zero or placeholder IDs.
 
 6. If repository rulesets unexpectedly fail, render the equivalent legacy
    public-Free branch protection instead:
@@ -155,10 +155,10 @@ required check under strict base-current policy. Therefore:
 - if Railway or GitHub's API is unavailable, or verification fails, the check
   remains absent. Merge is blocked, which is the intended failure mode.
 - any reviewed policy, transition, verifier, service, generation-helper,
-  canonical-workflow, Dockerfile, Railway-config, or App-manifest byte change
-  produces a new required context. Deploy the new image and review/update the
-  ruleset payload; the safe interim state is blocked, never acceptance via an
-  old success.
+  canonical-workflow, Dockerfile, Docker-ignore, Railway-config, or App-manifest
+  byte change produces a new required context. Deploy the new image and
+  review/update the ruleset payload; the safe interim state is blocked, never
+  acceptance via an old success.
 
 The service handles `opened`, `reopened`, and `synchronize`, not `merge_group`.
 Do not enable GitHub merge queue without adding and testing a separate

@@ -20,6 +20,7 @@ GENERATION_FILES = (
     "github-app-manifest.json",
     "Dockerfile",
     "railway.toml",
+    ".dockerignore",
 )
 
 
@@ -63,6 +64,7 @@ def generation_digest(
         "github-app-manifest.json": root / "github-app-manifest.json",
         "Dockerfile": root.parent / "Dockerfile",
         "railway.toml": root.parent / "railway.toml",
+        ".dockerignore": root.parent / ".dockerignore",
     }
     digest = hashlib.sha256(b"ambush-external-assurance-generation-v1\0")
     for label in GENERATION_FILES:

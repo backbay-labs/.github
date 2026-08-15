@@ -4,8 +4,9 @@ ENV PYTHONDONTWRITEBYTECODE=1 \
     PYTHONUNBUFFERED=1
 
 WORKDIR /app
-COPY Dockerfile railway.toml /app/
+COPY Dockerfile railway.toml .dockerignore /app/
 COPY ambush-assurance/ /app/ambush-assurance/
+RUN python3 -B -c "import sys; sys.path.insert(0, '/app/ambush-assurance'); from generation import generation_digest; generation_digest()"
 
 USER 65534:65534
 EXPOSE 8080

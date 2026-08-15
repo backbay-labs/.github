@@ -5,5 +5,4 @@ ambush-assurance/tests
 ambush-assurance/rulesets
 ambush-assurance/README.md
 ambush-assurance/RULESETS.md
-ambush-assurance/github-app-manifest.json
 **/*.pyc

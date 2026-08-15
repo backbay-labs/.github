@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import fnmatch
 import importlib.util
 from pathlib import Path
 import shutil
@@ -16,6 +17,7 @@ assert SPEC is not None and SPEC.loader is not None
 ruleset = importlib.util.module_from_spec(SPEC)
 sys.modules[SPEC.name] = ruleset
 SPEC.loader.exec_module(ruleset)
+import generation  # noqa: E402
 BRANCH_SPEC = importlib.util.spec_from_file_location(
     "ambush_branch_protection", PACKAGE_ROOT / "rulesets/render_branch_protection.py"
 )
@@ -99,6 +101,10 @@ class AppRulesetTests(unittest.TestCase):
                     PACKAGE_ROOT.parent / "railway.toml",
                     root.parent / "railway.toml",
                 ),
+                ".dockerignore": (
+                    PACKAGE_ROOT.parent / ".dockerignore",
+                    root.parent / ".dockerignore",
+                ),
             }
             for source, destination in generation_files.values():
                 destination.parent.mkdir(parents=True, exist_ok=True)
@@ -135,6 +141,56 @@ class AppRulesetTests(unittest.TestCase):
                         ],
                     )
                     path.write_bytes(original_bytes)
+
+    def test_docker_image_generation_contract_is_executable_and_context_complete(self) -> None:
+        repository_root = PACKAGE_ROOT.parent
+        expected_sources = {
+            "policy.toml": PACKAGE_ROOT / "policy.toml",
+            "transitions.toml": PACKAGE_ROOT / "transitions.toml",
+            "check.py": PACKAGE_ROOT / "check.py",
+            "service.py": PACKAGE_ROOT / "service.py",
+            "generation.py": PACKAGE_ROOT / "generation.py",
+            "canonical/ci.yml": PACKAGE_ROOT / "canonical/ci.yml",
+            "github-app-manifest.json": PACKAGE_ROOT / "github-app-manifest.json",
+            "Dockerfile": repository_root / "Dockerfile",
+            "railway.toml": repository_root / "railway.toml",
+            ".dockerignore": repository_root / ".dockerignore",
+        }
+        self.assertEqual(set(generation.GENERATION_FILES), set(expected_sources))
+        self.assertTrue(all(path.is_file() and not path.is_symlink() for path in expected_sources.values()))
+
+        ignored_patterns = [
+            line.strip()
+            for line in (repository_root / ".dockerignore").read_text(encoding="utf-8").splitlines()
+            if line.strip() and not line.lstrip().startswith("#")
+        ]
+        context_paths = {
+            label: (
+                f"ambush-assurance/{label}"
+                if label not in {"Dockerfile", "railway.toml", ".dockerignore"}
+                else label
+            )
+            for label in expected_sources
+        }
+        for label, context_path in context_paths.items():
+            with self.subTest(label=label):
+                self.assertFalse(
+                    any(
+                        not pattern.startswith("!")
+                        and (
+                            fnmatch.fnmatchcase(context_path, pattern)
+                            or context_path == pattern.rstrip("/")
+                            or context_path.startswith(pattern.rstrip("/") + "/")
+                        )
+                        for pattern in ignored_patterns
+                    ),
+                    f"mandatory image generation input is excluded: {context_path}",
+                )
+
+        dockerfile = (repository_root / "Dockerfile").read_text(encoding="utf-8")
+        self.assertIn("COPY Dockerfile railway.toml .dockerignore /app/", dockerfile)
+        self.assertIn("COPY ambush-assurance/ /app/ambush-assurance/", dockerfile)
+        self.assertIn("from generation import generation_digest; generation_digest()", dockerfile)
 
 
 if __name__ == "__main__":
