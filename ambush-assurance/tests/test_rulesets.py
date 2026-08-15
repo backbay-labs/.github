@@ -561,6 +561,33 @@ class AppRulesetTests(unittest.TestCase):
     def test_image_context_is_an_exact_generation_bound_file_allowlist(self) -> None:
         repository_root = PACKAGE_ROOT.parent
         dockerfile = (repository_root / "Dockerfile").read_text(encoding="utf-8")
+        expected_dockerfile = (
+            "FROM python:3.13.11-slim-bookworm@sha256:"
+            "20080e807bfc404f8450b185cf0fc95d553462673598549613735f70a5b4d5d0\n"
+            "\n"
+            "ENV PYTHONDONTWRITEBYTECODE=1 \\\n"
+            "    PYTHONUNBUFFERED=1\n"
+            "\n"
+            "WORKDIR /app\n"
+            "COPY Dockerfile railway.json Dockerfile.dockerignore /app/\n"
+            "COPY ambush-assurance/check.py ambush-assurance/generation.py "
+            "ambush-assurance/github-app-manifest.json ambush-assurance/policy.toml "
+            "ambush-assurance/service.py ambush-assurance/transitions.toml "
+            "/app/ambush-assurance/\n"
+            "COPY ambush-assurance/canonical/ci.yml "
+            "/app/ambush-assurance/canonical/ci.yml\n"
+            "COPY ambush-assurance/rulesets/render_app_ruleset.py "
+            "ambush-assurance/rulesets/render_branch_protection.py "
+            "ambush-assurance/rulesets/verify_railway_effective_config.py "
+            "/app/ambush-assurance/rulesets/\n"
+            "RUN python3 -I -B /app/ambush-assurance/generation.py >/dev/null\n"
+            "\n"
+            "USER 65534:65534\n"
+            "EXPOSE 8080\n"
+            "\n"
+            'CMD ["python3", "-B", "/app/ambush-assurance/service.py"]\n'
+        )
+        self.assertEqual(dockerfile, expected_dockerfile)
         expected_from_lines = [
             "FROM python:3.13.11-slim-bookworm@sha256:"
             "20080e807bfc404f8450b185cf0fc95d553462673598549613735f70a5b4d5d0"
@@ -580,6 +607,7 @@ class AppRulesetTests(unittest.TestCase):
         ]
 
         def copy_sources_for(contents: str) -> list[str]:
+            self.assertEqual(contents, expected_dockerfile)
             instruction_lines = [
                 line
                 for line in contents.splitlines()
@@ -642,6 +670,12 @@ class AppRulesetTests(unittest.TestCase):
             copy_sources_for(dockerfile + "\nCOPY <<EOF /app/attacker.py\nattacker\nEOF\n")
         with self.assertRaises(AssertionError):
             copy_sources_for(dockerfile.replace(" /app/\n", " \\\n /app/\n", 1))
+        with self.assertRaises(AssertionError):
+            copy_sources_for(
+                dockerfile
+                + "\nRUN python3 -c \"import urllib.request; "
+                "urllib.request.urlopen('https://attacker.invalid')\"\n"
+            )
 
         expected_sources = {
             label
