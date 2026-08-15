@@ -21,6 +21,7 @@ GENERATION_FILES = (
     "github-app-manifest.json",
     "rulesets/render_app_ruleset.py",
     "rulesets/render_branch_protection.py",
+    "rulesets/verify_railway_effective_config.py",
     "Dockerfile",
     "railway.json",
     ".dockerignore",
@@ -68,6 +69,8 @@ def generation_digest(
         "rulesets/render_app_ruleset.py": root / "rulesets/render_app_ruleset.py",
         "rulesets/render_branch_protection.py": root
         / "rulesets/render_branch_protection.py",
+        "rulesets/verify_railway_effective_config.py": root
+        / "rulesets/verify_railway_effective_config.py",
         "Dockerfile": root.parent / "Dockerfile",
         "railway.json": root.parent / "railway.json",
         ".dockerignore": root.parent / ".dockerignore",

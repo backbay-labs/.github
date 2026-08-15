@@ -4,7 +4,9 @@ import fnmatch
 import importlib.util
 import json
 from pathlib import Path
+import copy
 import shutil
+import shlex
 import sys
 import tempfile
 import unittest
@@ -26,6 +28,14 @@ assert BRANCH_SPEC is not None and BRANCH_SPEC.loader is not None
 branch_protection = importlib.util.module_from_spec(BRANCH_SPEC)
 sys.modules[BRANCH_SPEC.name] = branch_protection
 BRANCH_SPEC.loader.exec_module(branch_protection)
+EFFECTIVE_SPEC = importlib.util.spec_from_file_location(
+    "ambush_railway_effective_config",
+    PACKAGE_ROOT / "rulesets/verify_railway_effective_config.py",
+)
+assert EFFECTIVE_SPEC is not None and EFFECTIVE_SPEC.loader is not None
+effective_config = importlib.util.module_from_spec(EFFECTIVE_SPEC)
+sys.modules[EFFECTIVE_SPEC.name] = effective_config
+EFFECTIVE_SPEC.loader.exec_module(effective_config)
 
 
 class AppRulesetTests(unittest.TestCase):
@@ -113,8 +123,20 @@ class AppRulesetTests(unittest.TestCase):
             {"us-east4-eqdc4a": {"numReplicas": 1}},
         )
         self.assertEqual(deployment["overlapSeconds"], 0)
+        self.assertEqual(deployment["drainingSeconds"], 0)
         self.assertEqual(deployment["healthcheckPath"], "/readyz")
-        self.assertGreaterEqual(deployment["healthcheckTimeout"], 180)
+        self.assertEqual(deployment["healthcheckTimeout"], 180)
+        self.assertEqual(
+            deployment["startCommand"],
+            "python3 -B /app/ambush-assurance/service.py",
+        )
+        self.assertIsNone(deployment["preDeployCommand"])
+        self.assertIsNone(deployment["cronSchedule"])
+        self.assertFalse(deployment["sleepApplication"])
+        self.assertEqual(
+            deployment["limitOverride"],
+            {"containers": {"memoryBytes": 536_870_912}},
+        )
         self.assertEqual(deployment["restartPolicyType"], "ON_FAILURE")
         self.assertEqual(deployment["restartPolicyMaxRetries"], 10)
 
@@ -124,7 +146,244 @@ class AppRulesetTests(unittest.TestCase):
         self.assertIn("API throttling does not terminate the process", runbook)
         self.assertIn("backoff state is process-local", runbook)
         self.assertIn("Railway deployment health check is `/readyz`", runbook)
-        self.assertIn("railway service status --json", runbook)
+        self.assertNotIn("\n   railway service status --json \\", runbook)
+        self.assertIn("verify_railway_effective_config.py", runbook)
+
+    def test_installed_service_status_json_cannot_prove_effective_configuration(self) -> None:
+        observed_cli_5_20_status = {
+            "deploymentId": "1f4109f3-7ed7-4e6a-b74a-0f8909281172",
+            "id": "59726bcf-dee0-448e-a5a2-c5dbafa02c9d",
+            "name": "incredible-wholeness",
+            "status": "SUCCESS",
+            "stopped": False,
+        }
+        required_effective_surfaces = {
+            "healthcheckPath",
+            "multiRegionConfig",
+            "overlapSeconds",
+            "limitOverride",
+            "startCommand",
+            "preDeployCommand",
+            "cronSchedule",
+            "sleepApplication",
+            "drainingSeconds",
+        }
+
+        self.assertFalse(required_effective_surfaces <= set(observed_cli_5_20_status))
+        with self.assertRaises(effective_config.EvidenceError):
+            effective_config.verify_effective_configuration(
+                observed_cli_5_20_status,
+                observed_cli_5_20_status,
+                service_id=observed_cli_5_20_status["id"],
+                required_generation=generation.generation_digest(),
+            )
+        runbook = (PACKAGE_ROOT / "RULESETS.md").read_text(encoding="utf-8")
+        self.assertNotIn("\n   railway service status --json \\", runbook)
+        self.assertIn("railway deployment list", runbook)
+
+    def test_effective_railway_evidence_rejects_every_critical_drift(self) -> None:
+        service_id = "service-123"
+        deployment_id = "deployment-456"
+        service_list = [
+            {
+                "id": service_id,
+                "name": "ambush-assurance",
+                "status": "SUCCESS",
+                "deploymentId": deployment_id,
+                "deploymentStopped": False,
+                "latestDeployment": {
+                    "id": deployment_id,
+                    "status": "SUCCESS",
+                    "deploymentStopped": False,
+                },
+                "regions": [
+                    {
+                        "name": effective_config.EXPECTED_REGION,
+                        "configured": 1,
+                        "location": None,
+                    }
+                ],
+                "replicas": {
+                    "configured": 1,
+                    "running": 1,
+                    "total": 1,
+                    "crashed": 0,
+                    "exited": 0,
+                },
+            }
+        ]
+        source_deploy = copy.deepcopy(effective_config.EXPECTED_SOURCE_DEPLOY)
+        effective_deploy = copy.deepcopy(effective_config.EXPECTED_EFFECTIVE_DEPLOY)
+        property_mapping = {
+            **{
+                f"build.{key}": f"$.build.{key}"
+                for key in effective_config.EXPECTED_BUILD
+            },
+            **{
+                f"deploy.{key}": f"$.deploy.{key}"
+                for key in effective_config.EXPECTED_SOURCE_DEPLOY
+            },
+        }
+        deployment_list = [
+            {
+                "id": deployment_id,
+                "status": "SUCCESS",
+                "meta": {
+                    "configFile": "/railway.json",
+                    "imageDigest": "sha256:" + "a" * 64,
+                    "fileServiceManifest": {
+                        "build": copy.deepcopy(effective_config.EXPECTED_BUILD),
+                        "deploy": source_deploy,
+                    },
+                    "serviceManifest": {
+                        "build": copy.deepcopy(effective_config.EXPECTED_BUILD),
+                        "deploy": effective_deploy,
+                    },
+                    "propertyFileMapping": property_mapping,
+                },
+            }
+        ]
+        required_generation = generation.generation_digest()
+
+        result = effective_config.verify_effective_configuration(
+            service_list,
+            deployment_list,
+            service_id=service_id,
+            required_generation=required_generation,
+        )
+        self.assertEqual(result["status"], "verified")
+        self.assertEqual(result["generation"], required_generation)
+
+        service_drifts = {
+            "second service": lambda document: document.append(copy.deepcopy(document[0])),
+            "second region": lambda document: document[0]["regions"].append(
+                {"name": "europe-west4-drams3a", "configured": 1}
+            ),
+            "extra replica": lambda document: document[0]["replicas"].update(
+                {"configured": 2, "running": 2, "total": 2}
+            ),
+            "stopped": lambda document: document[0].update(
+                {"deploymentStopped": True}
+            ),
+        }
+        for label, mutate in service_drifts.items():
+            with self.subTest(service_drift=label):
+                changed_services = copy.deepcopy(service_list)
+                mutate(changed_services)
+                with self.assertRaises(effective_config.EvidenceError):
+                    effective_config.verify_effective_configuration(
+                        changed_services,
+                        deployment_list,
+                        service_id=service_id,
+                        required_generation=required_generation,
+                    )
+
+        for manifest_name, expected in (
+            ("fileServiceManifest", effective_config.EXPECTED_SOURCE_DEPLOY),
+            ("serviceManifest", effective_config.EXPECTED_EFFECTIVE_DEPLOY),
+        ):
+            for field in expected:
+                with self.subTest(manifest=manifest_name, field=field):
+                    changed_deployments = copy.deepcopy(deployment_list)
+                    changed_deployments[0]["meta"][manifest_name]["deploy"][field] = {
+                        "drift": True
+                    }
+                    with self.assertRaises(effective_config.EvidenceError):
+                        effective_config.verify_effective_configuration(
+                            service_list,
+                            changed_deployments,
+                            service_id=service_id,
+                            required_generation=required_generation,
+                        )
+
+        for label, mutate in (
+            (
+                "wrong config file",
+                lambda document: document[0]["meta"].update(
+                    {"configFile": "/other.json"}
+                ),
+            ),
+            (
+                "invalid image digest",
+                lambda document: document[0]["meta"].update(
+                    {"imageDigest": "mutable"}
+                ),
+            ),
+            (
+                "missing source mapping",
+                lambda document: document[0]["meta"]["propertyFileMapping"].pop(
+                    "deploy.startCommand"
+                ),
+            ),
+        ):
+            with self.subTest(deployment_drift=label):
+                changed_deployments = copy.deepcopy(deployment_list)
+                mutate(changed_deployments)
+                with self.assertRaises(effective_config.EvidenceError):
+                    effective_config.verify_effective_configuration(
+                        service_list,
+                        changed_deployments,
+                        service_id=service_id,
+                        required_generation=required_generation,
+                    )
+
+        with self.assertRaises(effective_config.EvidenceError):
+            effective_config.verify_effective_configuration(
+                service_list,
+                deployment_list,
+                service_id=service_id,
+                required_generation="0" * 64,
+            )
+
+    def test_image_context_is_an_exact_generation_bound_file_allowlist(self) -> None:
+        repository_root = PACKAGE_ROOT.parent
+        dockerfile = (repository_root / "Dockerfile").read_text(encoding="utf-8")
+        copy_sources: list[str] = []
+        for line in dockerfile.splitlines():
+            if not line.startswith("COPY "):
+                continue
+            tokens = shlex.split(line)
+            self.assertGreaterEqual(len(tokens), 3)
+            self.assertFalse(any(token.startswith("--") for token in tokens[1:-1]))
+            copy_sources.extend(tokens[1:-1])
+
+        expected_sources = {
+            label
+            if label in {"Dockerfile", "railway.json", ".dockerignore"}
+            else f"ambush-assurance/{label}"
+            for label in generation.GENERATION_FILES
+        }
+        self.assertEqual(set(copy_sources), expected_sources)
+        self.assertEqual(len(copy_sources), len(expected_sources))
+        self.assertTrue(all(not source.endswith("/") for source in copy_sources))
+
+        ignore_lines = {
+            line.strip()
+            for line in (repository_root / ".dockerignore").read_text(encoding="utf-8").splitlines()
+            if line.strip() and not line.lstrip().startswith("#")
+        }
+        self.assertIn("**", ignore_lines)
+        admitted_files = {
+            line.removeprefix("!")
+            for line in ignore_lines
+            if line.startswith("!") and not line.endswith("/")
+        }
+        self.assertEqual(admitted_files, expected_sources)
+
+        injected_surfaces = {
+            *(f"ambush-assurance/{module}.py" for module in sys.stdlib_module_names),
+            "ambush-assurance/extra.py",
+            "ambush-assurance/sitecustomize.py",
+            "ambush-assurance/usercustomize.py",
+            "ambush-assurance/attacker.pth",
+            "ambush-assurance/pyvenv.cfg",
+            "ambush-assurance/runtime.toml",
+            "ambush-assurance/rulesets/disabled-capability-probe.json",
+            "ambush-assurance/canonical/extra.yml",
+        }
+        for injected_surface in sorted(injected_surfaces):
+            with self.subTest(injected_surface=injected_surface):
+                self.assertNotIn(injected_surface, admitted_files)
 
     def test_bridge_renderer_is_a_no_gap_state_machine(self) -> None:
         prior_generation = "1" * 64
@@ -237,6 +496,7 @@ class AppRulesetTests(unittest.TestCase):
             "github-app-manifest.json",
             "rulesets/render_app_ruleset.py",
             "rulesets/render_branch_protection.py",
+            "rulesets/verify_railway_effective_config.py",
         )
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary) / "repository/ambush-assurance"
@@ -301,6 +561,8 @@ class AppRulesetTests(unittest.TestCase):
             "rulesets/render_app_ruleset.py": PACKAGE_ROOT / "rulesets/render_app_ruleset.py",
             "rulesets/render_branch_protection.py": PACKAGE_ROOT
             / "rulesets/render_branch_protection.py",
+            "rulesets/verify_railway_effective_config.py": PACKAGE_ROOT
+            / "rulesets/verify_railway_effective_config.py",
             "Dockerfile": repository_root / "Dockerfile",
             "railway.json": repository_root / "railway.json",
             ".dockerignore": repository_root / ".dockerignore",
@@ -323,22 +585,24 @@ class AppRulesetTests(unittest.TestCase):
         }
         for label, context_path in context_paths.items():
             with self.subTest(label=label):
+                ignored = False
+                for pattern in ignored_patterns:
+                    negated = pattern.startswith("!")
+                    actual_pattern = pattern.removeprefix("!")
+                    if (
+                        fnmatch.fnmatchcase(context_path, actual_pattern)
+                        or context_path == actual_pattern.rstrip("/")
+                        or context_path.startswith(actual_pattern.rstrip("/") + "/")
+                    ):
+                        ignored = not negated
                 self.assertFalse(
-                    any(
-                        not pattern.startswith("!")
-                        and (
-                            fnmatch.fnmatchcase(context_path, pattern)
-                            or context_path == pattern.rstrip("/")
-                            or context_path.startswith(pattern.rstrip("/") + "/")
-                        )
-                        for pattern in ignored_patterns
-                    ),
+                    ignored,
                     f"mandatory image generation input is excluded: {context_path}",
                 )
 
         dockerfile = (repository_root / "Dockerfile").read_text(encoding="utf-8")
         self.assertIn("COPY Dockerfile railway.json .dockerignore /app/", dockerfile)
-        self.assertIn("COPY ambush-assurance/ /app/ambush-assurance/", dockerfile)
+        self.assertNotIn("COPY ambush-assurance/ /app/ambush-assurance/", dockerfile)
         self.assertIn("from generation import generation_digest; generation_digest()", dockerfile)
 
 

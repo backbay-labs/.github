@@ -5,15 +5,25 @@
     "dockerfilePath": "Dockerfile"
   },
   "deploy": {
+    "cronSchedule": null,
+    "drainingSeconds": 0,
     "healthcheckPath": "/readyz",
     "healthcheckTimeout": 180,
+    "limitOverride": {
+      "containers": {
+        "memoryBytes": 536870912
+      }
+    },
     "multiRegionConfig": {
       "us-east4-eqdc4a": {
         "numReplicas": 1
       }
     },
     "overlapSeconds": 0,
+    "preDeployCommand": null,
     "restartPolicyMaxRetries": 10,
-    "restartPolicyType": "ON_FAILURE"
+    "restartPolicyType": "ON_FAILURE",
+    "sleepApplication": false,
+    "startCommand": "python3 -B /app/ambush-assurance/service.py"
   }
 }

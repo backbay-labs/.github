@@ -107,20 +107,44 @@ These are future authorized steps, not commands executed by this package:
    hardened `GET /app` response whose ID equals `GITHUB_APP_ID` and the exact
    authenticated Ambush repository installation. The reviewed Railway config
    requires exactly one `us-east4-eqdc4a` replica, zero deployment overlap,
-   and bounded `ON_FAILURE` restart. The Railway deployment health check is `/readyz`
-   with a timeout exceeding one bounded identity-probe/retry interval;
-   `/healthz` remains process liveness only. After deployment, run the status probe with
-   explicit project/environment/service scope:
+   512 MiB memory, the sealed service start command, no pre-deploy or cron
+   command, no sleep, zero drain delay, and bounded `ON_FAILURE` restart. The
+   Railway deployment health check is `/readyz` with a timeout exceeding one
+   bounded identity-probe/retry interval; `/healthz` remains process liveness
+   only.
+
+   Railway CLI 5.20.0 `railway service status --json` is not evidence for this
+   contract: its JSON has only service/deployment identity, status, and stopped
+   state. Capture the complete environment service inventory and the newest
+   deployment metadata instead, always with explicit scope:
 
    ```bash
-   railway service status --json \
+   railway service list --json \
      --project EXACT_PROJECT_ID \
      --environment EXACT_ENVIRONMENT_ID \
-     --service EXACT_SERVICE_ID
+     > /tmp/ambush-railway-services.json
+   railway deployment list --json --limit 1 \
+     --project EXACT_PROJECT_ID \
+     --environment EXACT_ENVIRONMENT_ID \
+     --service EXACT_SERVICE_ID \
+     > /tmp/ambush-railway-deployment.json
+   G2_GENERATION_DIGEST=$(PYTHONPATH=ambush-assurance python3 -B -c \
+     'from generation import generation_digest; print(generation_digest())')
+   python3 -B ambush-assurance/rulesets/verify_railway_effective_config.py \
+     --service-list /tmp/ambush-railway-services.json \
+     --deployment-list /tmp/ambush-railway-deployment.json \
+     --service-id EXACT_SERVICE_ID \
+     --generation "$G2_GENERATION_DIGEST"
    ```
 
-   Inspect the deployment's effective config to verify one replica in that
-   region and `overlapSeconds: 0` before accepting readiness.
+   The standard-library verifier rejects a second service or region, any
+   non-running replica, a non-successful/stopped/mismatched newest deployment,
+   an unpinned image digest, any missing source mapping, or drift in every
+   security-critical source/effective deploy field. The deployment's
+   `meta.fileServiceManifest` proves the reviewed `/railway.json` source and
+   `meta.serviceManifest` proves the merged effective values. Its emitted G2
+   generation must equal the context of the real App-owned success required in
+   step 5; deployment metadata does not itself publish the service's generation.
 5. Run a harmless Ambush PR. Confirm the App has no `pull_request` subscription
    and incomplete/failed runs create no required context, then confirm only the exact successful
    `pull_request` attempt with both dedicated jobs creates
@@ -207,14 +231,15 @@ G2-only rule. The legacy branch-protection renderer supports the same
 
 The quota circuit has no cross-replica coordinator. Horizontal scaling is
 therefore prohibited by the generation-bound `railway.json`: exactly one
-`us-east4-eqdc4a` replica and zero deployment overlap are part of the reviewed
-release identity. API throttling does not terminate the process; liveness stays
-up, readiness stays false, and a bounded background identity probe honors the
-same circuit; backoff state is process-local. A genuine crash followed by the
-configured bounded `ON_FAILURE` restart may make one new readiness request, but
-a continued `403`/`429` immediately restores the server-directed backoff and
-cannot issue a required check. Do not scale or override the effective deployment
-without first designing and generation-binding shared quota coordination.
+`us-east4-eqdc4a` replica, zero deployment overlap, and 512 MiB memory are part
+of the reviewed release identity. API throttling does not terminate the process;
+liveness stays up, readiness stays false, and a bounded background
+identity probe honors the same circuit; backoff state is process-local. A
+genuine crash followed by the configured bounded `ON_FAILURE` restart may make
+one new readiness request, but a continued `403`/`429` immediately restores the
+server-directed backoff and cannot issue a required check. Do not scale or
+override the effective deployment without first designing and
+generation-binding shared quota coordination.
 
 ## Consequences of the minimal active rule
 

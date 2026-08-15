@@ -164,8 +164,9 @@ create duplicate checks, but every such check is an identical success and a
 valid redelivery converges all exact App-owned duplicates.
 
 The production envelope is intentionally a singleton. The sole Railway
-config-as-code owner, `railway.json`, pins
-exactly one `us-east4-eqdc4a` replica and zero old/new deployment overlap;
+config-as-code owner, `railway.json`, pins exactly one `us-east4-eqdc4a`
+replica, zero old/new deployment overlap, 512 MiB memory, `/readyz`, the exact
+service start command, no pre-deploy or cron command, no sleep, and zero drain;
 horizontal scaling is outside the reviewed quota model. It separates 16 cheap I/O workers from exactly two
 expensive verification workers and 16 queued verifications. Each GitHub
 response is capped at 8 MiB; one verification is capped at 24 MiB of aggregate
@@ -211,17 +212,29 @@ numeric ID, so an old generation or forged same-name Actions check is
 irrelevant. The generation digest binds exact `policy.toml`, `transitions.toml`,
 `check.py`, `service.py`, `generation.py`, canonical workflow bytes, both
 executable ruleset/branch-protection renderers, `Dockerfile`, `.dockerignore`,
-`railway.json`, and the GitHub App manifest. The
+the effective-deployment verifier, `railway.json`, and the GitHub App manifest. The
 Docker image copies the deployment files it hashes and executes
 `generation_digest()` during the build, so a real ignored/missing generation
 input fails the image build and local rendering matches deployed derivation.
+The Docker context is deny-all with exact file exceptions, and every `COPY`
+source is an individual generation-bound file. Unreviewed top-level modules
+such as `json.py`, `sitecustomize.py`, `.pth` files, auxiliary configuration,
+tests, documentation, and the disabled capability probe are absent from the
+runtime image rather than merely untrusted.
 `Dockerfile` pins the multi-architecture
 Python image index digest, runs as UID/GID 65534, and installs no packages.
 `railway.json` declares `/readyz` as the deployment health check with a
-180-second timeout, single-region/single-replica scale, zero overlap, and
-bounded on-failure restart policy. `/healthz` is liveness, not deployment
-readiness. Railway config-as-code overrides dashboard deployment values for
-that release; there is deliberately no second `railway.toml` owner.
+180-second timeout, single-region/single-replica scale, 512 MiB, zero
+overlap/drain, the exact start command, null pre-deploy/cron commands, disabled
+sleep, and bounded on-failure restart policy. `/healthz` is liveness, not
+deployment readiness. Railway config-as-code overrides dashboard deployment
+values for that release; there is deliberately no second `railway.toml` owner.
+After deployment, `rulesets/verify_railway_effective_config.py` consumes exact
+read-only `railway service list --json` and newest `railway deployment list
+--json` captures. It rejects missing or merged-away source values, extra
+services/regions/replicas, insufficient memory, stopped/non-successful state,
+or a deployment/image mismatch. `railway service status --json` is explicitly
+insufficient because it does not expose these effective fields.
 
 Runtime variables are `GITHUB_APP_ID`, `GITHUB_WEBHOOK_SECRET`, and
 `GITHUB_APP_PRIVATE_KEY`; Railway supplies `PORT`. The private key may contain
