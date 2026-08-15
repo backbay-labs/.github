@@ -46,6 +46,7 @@ from generation import CHECK_NAME_PREFIX, GenerationError, generation_digest
 
 REPOSITORY = "backbay-labs/ambush"
 REPOSITORY_ID = 1205258890
+GITHUB_API_ORIGIN = "https://api.github.com"
 BASE_REF = "main"
 CHECK_NAME = CHECK_NAME_PREFIX
 MAX_WEBHOOK_BYTES = 2 * 1024 * 1024
@@ -221,21 +222,17 @@ class Config:
             raise ServiceError(f"invalid required service configuration: {error}") from error
         if app_id <= 0 or not secret or not private_key or not (1 <= port <= 65535):
             raise ServiceError("app ID, webhook secret, private key, and port must be non-empty and valid")
-        api_url = os.environ.get("GITHUB_API_URL", "https://api.github.com").rstrip("/")
-        allow_insecure_loopback = (
-            os.environ.get("ASSURANCE_ALLOW_INSECURE_LOOPBACK_TESTS", "") == "1"
-        )
         return cls(
             app_id=app_id,
             webhook_secret=secret,
             private_key_pem=private_key,
-            api_url=api_url,
+            api_url=GITHUB_API_ORIGIN,
             policy_path=Path(os.environ.get("ASSURANCE_POLICY_PATH", package / "policy.toml")),
             transitions_path=Path(
                 os.environ.get("ASSURANCE_TRANSITIONS_PATH", package / "transitions.toml")
             ),
             port=port,
-            allow_insecure_loopback=allow_insecure_loopback,
+            allow_insecure_loopback=False,
         )
 
 

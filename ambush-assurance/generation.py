@@ -4,9 +4,12 @@
 from __future__ import annotations
 
 import hashlib
+import json
+import os
 from pathlib import Path
 import re
 import stat
+import sys
 
 
 CHECK_NAME_PREFIX = "ambush-external-assurance"
@@ -24,7 +27,10 @@ GENERATION_FILES = (
     "rulesets/verify_railway_effective_config.py",
     "Dockerfile",
     "railway.json",
-    ".dockerignore",
+    "Dockerfile.dockerignore",
+)
+DEPLOYMENT_ID = re.compile(
+    r"^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$"
 )
 
 
@@ -73,7 +79,7 @@ def generation_digest(
         / "rulesets/verify_railway_effective_config.py",
         "Dockerfile": root.parent / "Dockerfile",
         "railway.json": root.parent / "railway.json",
-        ".dockerignore": root.parent / ".dockerignore",
+        "Dockerfile.dockerignore": root.parent / "Dockerfile.dockerignore",
     }
     digest = hashlib.sha256(b"ambush-external-assurance-generation-v1\0")
     for label in GENERATION_FILES:
@@ -104,3 +110,30 @@ def generation_check_name_for_digest(digest: str) -> str:
     if re.fullmatch(r"[0-9a-f]{64}", digest) is None:
         raise GenerationError("generation digest must be exactly 64 lowercase hex characters")
     return f"{CHECK_NAME_PREFIX} / g-{digest}"
+
+
+def runtime_identity() -> dict[str, str]:
+    deployment_id = os.environ.get("RAILWAY_DEPLOYMENT_ID", "")
+    if DEPLOYMENT_ID.fullmatch(deployment_id) is None:
+        raise GenerationError("RAILWAY_DEPLOYMENT_ID is not a full lowercase UUID")
+    return {
+        "deployment_id": deployment_id,
+        "generation": generation_digest(),
+    }
+
+
+def main(arguments: list[str] | None = None) -> int:
+    actual_arguments = sys.argv[1:] if arguments is None else arguments
+    if not actual_arguments:
+        print(generation_digest())
+        return 0
+    if actual_arguments == ["--runtime-identity"]:
+        json.dump(runtime_identity(), sys.stdout, sort_keys=True)
+        sys.stdout.write("\n")
+        return 0
+    print("usage: generation.py [--runtime-identity]", file=sys.stderr)
+    return 2
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

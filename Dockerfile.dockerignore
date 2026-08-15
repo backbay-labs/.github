@@ -1,5 +1,5 @@
 **
-!.dockerignore
+!Dockerfile.dockerignore
 !Dockerfile
 !railway.json
 !ambush-assurance/

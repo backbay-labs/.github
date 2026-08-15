@@ -211,13 +211,15 @@ The branch rule pins the generation-specific required context to this App's
 numeric ID, so an old generation or forged same-name Actions check is
 irrelevant. The generation digest binds exact `policy.toml`, `transitions.toml`,
 `check.py`, `service.py`, `generation.py`, canonical workflow bytes, both
-executable ruleset/branch-protection renderers, `Dockerfile`, `.dockerignore`,
-the effective-deployment verifier, `railway.json`, and the GitHub App manifest. The
+executable ruleset/branch-protection renderers, `Dockerfile`,
+`Dockerfile.dockerignore`, the effective-deployment verifier, `railway.json`,
+and the GitHub App manifest. The
 Docker image copies the deployment files it hashes and executes
 `generation_digest()` during the build, so a real ignored/missing generation
 input fails the image build and local rendering matches deployed derivation.
-The Docker context is deny-all with exact file exceptions, and every `COPY`
-source is an individual generation-bound file. Unreviewed top-level modules
+`Dockerfile.dockerignore` is the sole Docker ignore owner and is itself
+generation-bound. Its context is deny-all with exact file exceptions, and
+every `COPY` source is an individual generation-bound file. Unreviewed modules
 such as `json.py`, `sitecustomize.py`, `.pth` files, auxiliary configuration,
 tests, documentation, and the disabled capability probe are absent from the
 runtime image rather than merely untrusted.
@@ -231,19 +233,24 @@ deployment readiness. Railway config-as-code overrides dashboard deployment
 values for that release; there is deliberately no second `railway.toml` owner.
 After deployment, `rulesets/verify_railway_effective_config.py` consumes exact
 read-only `railway service list --json` and newest `railway deployment list
---json` captures. It rejects missing or merged-away source values, extra
-services/regions/replicas, insufficient memory, stopped/non-successful state,
-or a deployment/image mismatch. `railway service status --json` is explicitly
-insufficient because it does not expose these effective fields.
+--json` captures plus an isolated runtime-identity command from the only active
+replica. It requires the exact `backbay-labs/.github` GitHub source on `main`,
+the externally accepted full commit, no image/local source, null root directory,
+no volumes or migration, exact source/effective manifests and property mapping,
+and caller-pinned deployment/image identity. The runtime result must bind the
+same deployment ID to the local accepted generation; the same Railway config
+deployed from older code cannot pass. `railway service status --json` is
+explicitly insufficient because it does not expose these effective fields.
 
 Runtime variables are `GITHUB_APP_ID`, `GITHUB_WEBHOOK_SECRET`, and
-`GITHUB_APP_PRIVATE_KEY`; Railway supplies `PORT`. The private key may contain
-literal newlines or escaped `\n`. `GITHUB_API_URL` defaults to
-`https://api.github.com` and is a GitHub.com/fake-server test hook; GitHub
-Enterprise base paths are not supported. The service rejects non-HTTPS API
-URLs; HTTP is available only with the explicit
-`ASSURANCE_ALLOW_INSECURE_LOOPBACK_TESTS=1` test switch and a literal loopback
-host.
+`GITHUB_APP_PRIVATE_KEY`; Railway supplies `PORT` and the system
+`RAILWAY_DEPLOYMENT_ID` used only by the isolated post-deployment artifact
+proof. The private key may contain
+literal newlines or escaped `\n`. Production hard-pins
+`https://api.github.com`; environment variables cannot replace that origin or
+enable insecure loopback before the App JWT is sent. Tests inject a fake origin
+and explicit loopback permission directly through `Config`, never through the
+production environment loader. GitHub Enterprise base paths are not supported.
 
 ## Current activation blocker
 

@@ -4,17 +4,23 @@
 from __future__ import annotations
 
 import argparse
+import importlib.util
 import json
 from pathlib import Path
 import sys
 
 PACKAGE_ROOT = Path(__file__).resolve().parents[1]
-sys.path.insert(0, str(PACKAGE_ROOT))
-from generation import (  # noqa: E402
-    GenerationError,
-    generation_check_name,
-    generation_check_name_for_digest,
+GENERATION_SPEC = importlib.util.spec_from_file_location(
+    "ambush_assurance_generation_for_ruleset",
+    PACKAGE_ROOT / "generation.py",
 )
+if GENERATION_SPEC is None or GENERATION_SPEC.loader is None:
+    raise RuntimeError("cannot load the exact assurance generation helper")
+GENERATION_MODULE = importlib.util.module_from_spec(GENERATION_SPEC)
+GENERATION_SPEC.loader.exec_module(GENERATION_MODULE)
+GenerationError = GENERATION_MODULE.GenerationError
+generation_check_name = GENERATION_MODULE.generation_check_name
+generation_check_name_for_digest = GENERATION_MODULE.generation_check_name_for_digest
 
 
 def payload(

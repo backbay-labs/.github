@@ -78,7 +78,10 @@ fail-closed and must not be activated until:
 
 These are future authorized steps, not commands executed by this package:
 
-1. Reserve the Railway service/domain without deploying the assurance image.
+1. Reserve an otherwise empty Railway project, service, and domain without
+   connecting a source or deploying the assurance image. Do not use
+   `railway up`: a local/CLI deployment has no GitHub commit identity. The
+   production environment must contain only this service and no volume.
 2. Replace `https://ambush-assurance.example.invalid/webhook` in
    `github-app-manifest.json` with the Railway public origin plus `/webhook`,
    register the private App, and record the returned numeric App `id`, PEM, and
@@ -89,7 +92,7 @@ These are future authorized steps, not commands executed by this package:
    merges: no old service can issue the new generation-specific context.
 
    ```bash
-   python3 ambush-assurance/rulesets/render_app_ruleset.py \
+   python3 -I -B ambush-assurance/rulesets/render_app_ruleset.py \
      --app-id RETURNED_GITHUB_APP_ID > /tmp/ambush-g2-only.json
    jq . /tmp/ambush-g2-only.json
    gh api --method POST \
@@ -101,7 +104,8 @@ These are future authorized steps, not commands executed by this package:
    The exact initial-activation endpoint is
    `POST /repos/backbay-labs/ambush/rulesets`. Initial activation is G2-only;
    there is no G1 service or context to bridge.
-4. Deploy the exact matching G2 image with `GITHUB_APP_ID`,
+4. Deploy the exact matching G2 image from the accepted
+   `backbay-labs/.github` `main` commit with `GITHUB_APP_ID`,
    `GITHUB_WEBHOOK_SECRET`, and `GITHUB_APP_PRIVATE_KEY` sealed. Require
    `/healthz` for liveness and `/readyz` for successful local key proof plus a
    hardened `GET /app` response whose ID equals `GITHUB_APP_ID` and the exact
@@ -111,7 +115,29 @@ These are future authorized steps, not commands executed by this package:
    command, no sleep, zero drain delay, and bounded `ON_FAILURE` restart. The
    Railway deployment health check is `/readyz` with a timeout exceeding one
    bounded identity-probe/retry interval; `/healthz` remains process liveness
-   only.
+   only. Do not configure `GITHUB_API_URL`: production code ignores that
+   environment name and hard-pins `https://api.github.com`.
+
+   Capture the exact accepted external commit before connecting the source,
+   then connect the empty service to that repository and branch. Connecting
+   the source is the deployment action; do not upload the local checkout:
+
+   ```bash
+   EXPECTED_COMMIT=$(gh api \
+     repos/backbay-labs/.github/git/ref/heads/main --jq .object.sha)
+   test "${#EXPECTED_COMMIT}" -eq 40
+   railway service source connect \
+     --repo backbay-labs/.github \
+     --branch main \
+     --project EXACT_PROJECT_ID \
+     --environment EXACT_ENVIRONMENT_ID \
+     --service EXACT_SERVICE_ID \
+     --json
+   ```
+
+   Wait until the source-connected deployment is `SUCCESS`. A commit movement
+   after capture fails verification; accept and review the new commit before
+   retrying rather than substituting it silently.
 
    Railway CLI 5.20.0 `railway service status --json` is not evidence for this
    contract: its JSON has only service/deployment identity, status, and stopped
@@ -128,23 +154,44 @@ These are future authorized steps, not commands executed by this package:
      --environment EXACT_ENVIRONMENT_ID \
      --service EXACT_SERVICE_ID \
      > /tmp/ambush-railway-deployment.json
-   G2_GENERATION_DIGEST=$(PYTHONPATH=ambush-assurance python3 -B -c \
-     'from generation import generation_digest; print(generation_digest())')
-   python3 -B ambush-assurance/rulesets/verify_railway_effective_config.py \
+   # Copy this literal from the separate authenticated Railway Deployment
+   # Details view for EXACT_DEPLOYMENT_ID. Do not derive it from either JSON
+   # file passed to the verifier.
+   EXPECTED_IMAGE_DIGEST=sha256:EXACT_64_LOWERCASE_HEX_FROM_DEPLOYMENT_DETAILS
+   G2_GENERATION_DIGEST=$(python3 -I -B ambush-assurance/generation.py)
+   railway ssh \
+     --project EXACT_PROJECT_ID \
+     --environment EXACT_ENVIRONMENT_ID \
+     --service EXACT_SERVICE_ID \
+     python3 -I -B /app/ambush-assurance/generation.py \
+       --runtime-identity \
+     > /tmp/ambush-railway-runtime-identity.json
+   python3 -I -B \
+     ambush-assurance/rulesets/verify_railway_effective_config.py \
      --service-list /tmp/ambush-railway-services.json \
      --deployment-list /tmp/ambush-railway-deployment.json \
+     --runtime-identity /tmp/ambush-railway-runtime-identity.json \
      --service-id EXACT_SERVICE_ID \
-     --generation "$G2_GENERATION_DIGEST"
+     --generation "$G2_GENERATION_DIGEST" \
+     --commit "$EXPECTED_COMMIT" \
+     --image-digest "$EXPECTED_IMAGE_DIGEST"
    ```
 
-   The standard-library verifier rejects a second service or region, any
-   non-running replica, a non-successful/stopped/mismatched newest deployment,
-   an unpinned image digest, any missing source mapping, or drift in every
-   security-critical source/effective deploy field. The deployment's
-   `meta.fileServiceManifest` proves the reviewed `/railway.json` source and
-   `meta.serviceManifest` proves the merged effective values. Its emitted G2
-   generation must equal the context of the real App-owned success required in
-   step 5; deployment metadata does not itself publish the service's generation.
+   The standard-library verifier requires the service source to be exactly
+   `{repo: backbay-labs/.github, image: null}`, the deployment metadata to bind
+   that repo, `main`, the caller-pinned 40-hex commit, null root directory, and
+   independently pinned image digest, and all service/deployment volume surfaces to be
+   empty and non-migrating. It compares `fileServiceManifest`,
+   `serviceManifest`, and `propertyFileMapping` as exact reviewed objects, so
+   missing, changed, or extra keys fail closed. Finally, the isolated command
+   executed inside the only active replica returns both its Railway deployment
+   ID and its generation. Matching those to the exact deployment record and
+   local accepted generation independently ties the serving artifact to the
+   deployment/image identity; deployment metadata alone is insufficient. The
+   expected image digest must come from the separate authenticated Deployment
+   Details observation for the exact deployment ID. It must not be copied or
+   computed from `/tmp/ambush-railway-deployment.json`, because comparing one
+   field to itself is not a provenance check.
 5. Run a harmless Ambush PR. Confirm the App has no `pull_request` subscription
    and incomplete/failed runs create no required context, then confirm only the exact successful
    `pull_request` attempt with both dedicated jobs creates
@@ -161,7 +208,7 @@ These are future authorized steps, not commands executed by this package:
    public-Free branch protection instead:
 
    ```bash
-   python3 ambush-assurance/rulesets/render_branch_protection.py \
+   python3 -I -B ambush-assurance/rulesets/render_branch_protection.py \
      --app-id RETURNED_GITHUB_APP_ID > /tmp/ambush-app-branch-protection.json
    jq . /tmp/ambush-app-branch-protection.json
    gh api --method PUT \
@@ -190,7 +237,7 @@ Never deploy G2 before the bridge rule is active.
    ID:
 
    ```bash
-   python3 ambush-assurance/rulesets/render_app_ruleset.py \
+   python3 -I -B ambush-assurance/rulesets/render_app_ruleset.py \
      --app-id RETURNED_GITHUB_APP_ID \
      --prior-generation G1_GENERATION_DIGEST > /tmp/ambush-g1-g2-bridge.json
    jq . /tmp/ambush-g1-g2-bridge.json

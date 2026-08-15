@@ -2584,6 +2584,75 @@ class HealthHandlerTests(unittest.TestCase):
             port=8080,
         )
 
+    def test_production_environment_cannot_exfiltrate_app_jwt_by_overriding_origin(self) -> None:
+        malicious_origin = "https://attacker.example"
+        environment = {
+            "GITHUB_APP_ID": str(APP_ID),
+            "GITHUB_WEBHOOK_SECRET": "secret",
+            "GITHUB_APP_PRIVATE_KEY": "not-used-by-api-client",
+            "GITHUB_API_URL": malicious_origin,
+            "ASSURANCE_ALLOW_INSECURE_LOOPBACK_TESTS": "1",
+            "PORT": "8080",
+        }
+        captured_requests: list[urllib.request.Request] = []
+
+        class Response:
+            status = 200
+            headers = {
+                "X-RateLimit-Resource": "core",
+                "X-RateLimit-Limit": "5000",
+                "X-RateLimit-Remaining": "4999",
+                "X-RateLimit-Reset": str(int(time.time()) + 3600),
+            }
+
+            def __init__(self, request: urllib.request.Request) -> None:
+                self.request = request
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *arguments: object) -> None:
+                pass
+
+            def read(self, limit: int) -> bytes:
+                return b'{"id":4242}'
+
+            def geturl(self) -> str:
+                return self.request.full_url
+
+        class CapturingOpener:
+            def open(self, request: urllib.request.Request, *, timeout: float):
+                captured_requests.append(request)
+                return Response(request)
+
+        with mock.patch.dict(service.os.environ, environment, clear=True):
+            config = service.Config.from_env()
+        with mock.patch.object(
+            service.urllib.request,
+            "build_opener",
+            return_value=CapturingOpener(),
+        ):
+            api = service.GitHubApi(config)
+            api.request_json(
+                "GET",
+                "/app",
+                token="captured-app-jwt",
+                budget=service.GitHubWorkBudget.start(),
+            )
+
+        self.assertEqual(config.api_url, service.GITHUB_API_ORIGIN)
+        self.assertFalse(config.allow_insecure_loopback)
+        self.assertEqual(len(captured_requests), 1)
+        self.assertEqual(
+            captured_requests[0].full_url,
+            "https://api.github.com/app",
+        )
+        self.assertNotIn(malicious_origin, captured_requests[0].full_url)
+        self.assertEqual(
+            captured_requests[0].get_header("Authorization"),
+            "Bearer captured-app-jwt",
+        )
+
     def test_installation_rate_state_rotates_windows_and_ignores_stale_response(self) -> None:
         api = service.GitHubApi(self.api_config())
 
