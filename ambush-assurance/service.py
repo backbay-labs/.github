@@ -740,18 +740,18 @@ class GitHubApi:
             secondary_limited = self._observe_secondary_rate_limit(
                 error.code, error.headers, secondary_scope
             )
-            raw_error = error.read(min(actual_response_limit, 8192) + 1)
-            if budget is not None and not prebudgeted:
-                budget.consume_response_bytes(len(raw_error))
-            if 300 <= error.code < 400:
-                raise ServiceError("GitHub API redirect was rejected") from error
             try:
+                raw_error = error.read(min(actual_response_limit, 8192) + 1)
+                if budget is not None and not prebudgeted:
+                    budget.consume_response_bytes(len(raw_error))
+                if 300 <= error.code < 400:
+                    raise ServiceError("GitHub API redirect was rejected") from error
                 self._observe_rate_headers(error.headers, primary_scope)
-            except ServiceError as rate_error:
+            except Exception as diagnostic_error:
                 if secondary_limited:
                     raise RateCapacityError(
                         "GitHub API rejected the request while a rate circuit opened"
-                    ) from rate_error
+                    ) from diagnostic_error
                 raise
             if secondary_limited:
                 raise RateCapacityError(
@@ -1358,8 +1358,17 @@ class WebhookApplication:
 
     def _bind_installation(self, installation_id: int) -> None:
         with self._readiness_lock:
-            bound = self.ready and self._installation_id == installation_id
+            identity_matches = self._installation_id == installation_id
+            capacity_recovery_pending = (
+                self._readiness_retryable
+                and self._capacity_block_epoch > self._capacity_proved_epoch
+            )
+            bound = self.ready and identity_matches
             should_recheck = self.ready and not bound
+        if not bound and identity_matches and capacity_recovery_pending:
+            raise RateCapacityError(
+                "accepted work is waiting for GitHub rate-capacity recovery"
+            )
         if should_recheck:
             self._schedule_installation_recheck(installation_id)
         if not bound:
@@ -1410,6 +1419,7 @@ class WebhookApplication:
                     with self._queue_idle:
                         if deferred:
                             self._deferred_verifications[item.key] = item
+                            self._resume_deferred_verifications_locked()
                         else:
                             self._pending_keys.discard(item.key)
                             head_pending = self._pending_by_head_repository.get(

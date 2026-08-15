@@ -2049,6 +2049,271 @@ class ServiceIntegrationTests(unittest.TestCase):
         self.assertTrue(self.application.ready)
         self.assertEqual(len(self.app_checks()), 1)
 
+    def test_recovery_before_deferred_insertion_immediately_requeues_item(self) -> None:
+        body = self.workflow_payload()
+        resumed_empty = threading.Event()
+        calls = 0
+        original_resume = self.application._resume_deferred_verifications_locked
+
+        def observed_resume() -> None:
+            was_empty = not self.application._deferred_verifications
+            original_resume()
+            if (
+                was_empty
+                and threading.current_thread().name
+                == "ambush-assurance-readiness"
+            ):
+                resumed_empty.set()
+
+        def controlled_verification(
+            _root: dict[str, object], *, retain_on_capacity: bool = False
+        ) -> tuple[int, dict[str, object]]:
+            nonlocal calls
+            calls += 1
+            self.assertTrue(retain_on_capacity)
+            if calls == 1:
+                self.application._rate_capacity_blocked()
+                self.assertTrue(resumed_empty.wait(timeout=5))
+                return 202, {"status": "deferred", "reason": "capacity"}
+            return 202, {"status": "blocked", "reason": "fixture"}
+
+        with mock.patch.object(
+            self.application,
+            "_resume_deferred_verifications_locked",
+            side_effect=observed_resume,
+        ), mock.patch.object(
+            self.application,
+            "_handle_workflow_run",
+            side_effect=controlled_verification,
+        ):
+            self.assertEqual(
+                self.application.enqueue_webhook(
+                    self.headers(body, **{"x-github-event": "workflow_run"}),
+                    body,
+                ),
+                (202, {"status": "queued"}),
+            )
+            completed_without_manual_resume = self.application.wait_for_idle(
+                timeout=0.5
+            )
+            if not completed_without_manual_resume:
+                with self.application._queue_lock:
+                    original_resume()
+                self.assertTrue(self.application.wait_for_idle(timeout=5))
+
+        self.assertTrue(resumed_empty.is_set())
+        self.assertTrue(completed_without_manual_resume)
+        self.assertEqual(calls, 2)
+        with self.application._queue_lock:
+            self.assertEqual(self.application._queue_pending, 0)
+            self.assertNotIn((777, RUN_ATTEMPT), self.application._pending_keys)
+            self.assertEqual(self.application._deferred_verifications, {})
+
+    def test_two_already_accepted_items_both_defer_when_first_opens_circuit(self) -> None:
+        first_body = self.queued_workflow_body(880, 222)
+        second_body = self.queued_workflow_body(881, 333)
+        release_first = threading.Event()
+        circuit_open = threading.Event()
+        attempts = {880: 0, 881: 0}
+        original_handle = self.application._handle_workflow_run
+
+        def controlled_verification(
+            root: dict[str, object], *, retain_on_capacity: bool = False
+        ) -> tuple[int, dict[str, object]]:
+            workflow_run = root["workflow_run"]
+            assert isinstance(workflow_run, dict)
+            run_id = int(workflow_run["id"])
+            attempts[run_id] += 1
+            if attempts[run_id] > 1:
+                return 202, {"status": "blocked", "reason": "fixture"}
+            if run_id == 880:
+                self.assertTrue(release_first.wait(timeout=5))
+                self.application._rate_capacity_blocked()
+                circuit_open.set()
+                return 202, {"status": "deferred", "reason": "capacity"}
+            self.assertTrue(circuit_open.wait(timeout=5))
+            return original_handle(root, retain_on_capacity=retain_on_capacity)
+
+        with mock.patch.object(
+            self.application, "start_readiness_worker"
+        ), mock.patch.object(
+            self.application,
+            "_handle_workflow_run",
+            side_effect=controlled_verification,
+        ):
+            self.assertEqual(
+                self.application.enqueue_webhook(
+                    self.headers(first_body, **{"x-github-event": "workflow_run"}),
+                    first_body,
+                ),
+                (202, {"status": "queued"}),
+            )
+            self.assertEqual(
+                self.application.enqueue_webhook(
+                    self.headers(second_body, **{"x-github-event": "workflow_run"}),
+                    second_body,
+                ),
+                (202, {"status": "queued"}),
+            )
+            release_first.set()
+            deadline = time.monotonic() + 5
+            with self.application._work_queue.all_tasks_done:
+                while self.application._work_queue.unfinished_tasks:
+                    remaining = deadline - time.monotonic()
+                    self.assertGreater(remaining, 0)
+                    self.application._work_queue.all_tasks_done.wait(remaining)
+            with self.application._queue_lock:
+                retained_before_recovery = set(
+                    self.application._deferred_verifications
+                )
+                pending_before_recovery = self.application._queue_pending
+            requests_before_recovery = list(self.state.requests)
+
+            self.assertTrue(self.application.refresh_readiness())
+            self.assertTrue(self.application.wait_for_idle(timeout=5))
+
+        self.assertEqual(requests_before_recovery, [])
+        self.assertEqual(
+            retained_before_recovery,
+            {(880, RUN_ATTEMPT), (881, RUN_ATTEMPT)},
+        )
+        self.assertEqual(pending_before_recovery, 2)
+        self.assertEqual(attempts, {880: 2, 881: 2})
+        with self.application._queue_lock:
+            self.assertEqual(self.application._queue_pending, 0)
+            self.assertEqual(self.application._pending_keys, set())
+            self.assertEqual(self.application._deferred_verifications, {})
+
+    def test_permanent_identity_failure_is_not_misclassified_as_capacity(self) -> None:
+        root = json.loads(self.workflow_payload())
+        with self.application._readiness_lock:
+            self.application.ready = False
+            self.application._readiness_retryable = False
+            self.application._capacity_block_epoch = 2
+            self.application._capacity_proved_epoch = 1
+
+        status, response = self.application._handle_workflow_run(
+            root, retain_on_capacity=True
+        )
+
+        self.assertEqual((status, response["status"]), (202, "blocked"))
+        self.assertEqual(response["reason"], "verification")
+        self.assertEqual(self.state.requests, [])
+
+    def _secondary_error_retained_after_diagnostic_failure(
+        self,
+        error: urllib.error.HTTPError,
+        *,
+        budget: service.GitHubWorkBudget | None = None,
+    ) -> bool:
+        body = self.workflow_payload()
+        patches = [
+            mock.patch.object(self.application, "start_readiness_worker"),
+            mock.patch.object(self.application.api._opener, "open", side_effect=error),
+        ]
+        if budget is not None:
+            patches.append(
+                mock.patch.object(
+                    service.GitHubWorkBudget, "start", return_value=budget
+                )
+            )
+        with contextlib.ExitStack() as stack:
+            for patcher in patches:
+                stack.enter_context(patcher)
+            self.assertEqual(
+                self.application.enqueue_webhook(
+                    self.headers(body, **{"x-github-event": "workflow_run"}),
+                    body,
+                ),
+                (202, {"status": "queued"}),
+            )
+            deadline = time.monotonic() + 5
+            retained = False
+            while time.monotonic() < deadline:
+                with self.application._queue_lock:
+                    retained = (777, RUN_ATTEMPT) in (
+                        self.application._deferred_verifications
+                    )
+                    removed = (777, RUN_ATTEMPT) not in self.application._pending_keys
+                if retained or removed:
+                    break
+                time.sleep(0.005)
+
+        self.assertEqual(self.state.requests, [])
+        if retained:
+            with self.application.api._rate_lock:
+                state = self.application.api._installation_rates[99]
+                state["remaining"] = None
+                state["reset"] = 0
+                state["primary_blocked_until"] = 0
+                state["secondary_blocked_until"] = 0
+            with self.application._readiness_lock:
+                self.application._capacity_proved_epoch = (
+                    self.application._capacity_block_epoch
+                )
+                self.application.ready = True
+                self.application._readiness_retryable = False
+            with mock.patch.object(
+                self.application,
+                "_handle_workflow_run",
+                return_value=(202, {"status": "blocked", "reason": "fixture"}),
+            ):
+                with self.application._queue_lock:
+                    self.application._resume_deferred_verifications_locked()
+                self.assertTrue(self.application.wait_for_idle(timeout=5))
+        return retained
+
+    def test_secondary_observation_retains_item_when_error_body_read_fails(self) -> None:
+        class FailingBody:
+            def read(self, _limit: int) -> bytes:
+                raise OSError("fixture response body read failed")
+
+            def close(self) -> None:
+                pass
+
+        reset = int(time.time()) + 3_600
+        error = urllib.error.HTTPError(
+            "http://127.0.0.1/token",
+            403,
+            "secondary limit",
+            {
+                "Retry-After": "60",
+                "X-RateLimit-Resource": "core",
+                "X-RateLimit-Limit": "5000",
+                "X-RateLimit-Remaining": "4998",
+                "X-RateLimit-Reset": str(reset),
+            },
+            FailingBody(),
+        )
+
+        self.assertTrue(
+            self._secondary_error_retained_after_diagnostic_failure(error)
+        )
+
+    def test_secondary_observation_retains_item_when_response_budget_fails(self) -> None:
+        reset = int(time.time()) + 3_600
+        error = urllib.error.HTTPError(
+            "http://127.0.0.1/token",
+            429,
+            "secondary limit",
+            {
+                "Retry-After": "60",
+                "X-RateLimit-Resource": "core",
+                "X-RateLimit-Limit": "5000",
+                "X-RateLimit-Remaining": "4998",
+                "X-RateLimit-Reset": str(reset),
+            },
+            io.BytesIO(b"{}"),
+        )
+        budget = service.GitHubWorkBudget.start()
+        budget.max_response_bytes = 0
+
+        self.assertTrue(
+            self._secondary_error_retained_after_diagnostic_failure(
+                error, budget=budget
+            )
+        )
+
     def test_valid_github_rate_headers_allow_exact_success(self) -> None:
         self.state.rate_limit_remaining = 4_999
         self.state.rate_limit_reset = int(time.time()) + 3_600

@@ -194,8 +194,11 @@ GitHub expects a 2xx webhook response within roughly 10 seconds and does not
 automatically redeliver failures. The I/O path therefore returns `202` only
 after bounded queue admission. If accepted work discovers a rate circuit, it
 keeps its queue slot and is retained in bounded process memory without sleeping
-a verifier worker. Later deliveries receive `503`; after authenticated capacity
-reproof, the retained item resumes, and an explicit duplicate redelivery is
+a verifier worker. Every peer already accepted before that circuit opened also
+defers before candidate work. A secondary-limit observation remains authoritative
+even if its untrusted error body cannot be read or exhausts the response budget.
+Later deliveries receive `503`; after authenticated capacity reproof, every
+retained item resumes exactly once, and an explicit duplicate redelivery is
 idempotent. A full queue, process crash before retained work finishes, or outage
 stays fail-closed and requires an operator to use GitHub's recent-delivery
 redelivery UI/API; the required check remains absent until a delivery is
