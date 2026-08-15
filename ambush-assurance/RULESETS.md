@@ -157,7 +157,7 @@ These are future authorized steps, not commands executed by this package:
    # Copy this literal from the separate authenticated Railway Deployment
    # Details view for EXACT_DEPLOYMENT_ID. Do not derive it from either JSON
    # file passed to the verifier.
-   EXPECTED_IMAGE_DIGEST=sha256:EXACT_64_LOWERCASE_HEX_FROM_DEPLOYMENT_DETAILS
+   OBSERVED_DEPLOYED_IMAGE_DIGEST=sha256:EXACT_64_LOWERCASE_HEX_FROM_DEPLOYMENT_DETAILS
    G2_GENERATION_DIGEST=$(python3 -I -B ambush-assurance/generation.py)
    railway ssh \
      --project EXACT_PROJECT_ID \
@@ -174,24 +174,29 @@ These are future authorized steps, not commands executed by this package:
      --service-id EXACT_SERVICE_ID \
      --generation "$G2_GENERATION_DIGEST" \
      --commit "$EXPECTED_COMMIT" \
-     --image-digest "$EXPECTED_IMAGE_DIGEST"
+     --observed-image-digest "$OBSERVED_DEPLOYED_IMAGE_DIGEST"
    ```
 
    The standard-library verifier requires the service source to be exactly
    `{repo: backbay-labs/.github, image: null}`, the deployment metadata to bind
    that repo, `main`, the caller-pinned 40-hex commit, null root directory, and
-   independently pinned image digest, and all service/deployment volume surfaces to be
-   empty and non-migrating. It compares `fileServiceManifest`,
-   `serviceManifest`, and `propertyFileMapping` as exact reviewed objects, so
-   missing, changed, or extra keys fail closed. Finally, the isolated command
-   executed inside the only active replica returns both its Railway deployment
-   ID and its generation. Matching those to the exact deployment record and
-   local accepted generation independently ties the serving artifact to the
-   deployment/image identity; deployment metadata alone is insufficient. The
-   expected image digest must come from the separate authenticated Deployment
-   Details observation for the exact deployment ID. It must not be copied or
-   computed from `/tmp/ambush-railway-deployment.json`, because comparing one
-   field to itself is not a provenance check.
+   a separately authenticated observation of the deployed image digest. All
+   service/deployment volume surfaces must be empty and non-migrating. It
+   compares `fileServiceManifest`, `serviceManifest`, and
+   `propertyFileMapping` as exact reviewed objects and binds the only live
+   replica's deployment ID and generation. The observed digest must come from
+   the separate authenticated Deployment Details view, never the deployment
+   JSON being checked. Railway's authenticated source-builder and control plane
+   is the deployment-provenance trust root because it owns the source
+   connection, build, metadata, runtime, and secrets. These cross-surface checks
+   establish consistency only; they do not prove independent build provenance
+   or a cryptographic source-to-image theorem. A compromised Railway control
+   plane can fabricate self-consistent evidence that this verifier accepts.
+   Stronger provenance requires an external builder or independently verified
+   registry attestation and transparency system, which this minimal package
+   does not have. The exact source/commit/config, no-volume/runtime bindings,
+   pinned base image, and Docker allowlist remain required within that explicit
+   trust boundary.
 5. Run a harmless Ambush PR. Confirm the App has no `pull_request` subscription
    and incomplete/failed runs create no required context, then confirm only the exact successful
    `pull_request` attempt with both dedicated jobs creates

@@ -237,10 +237,24 @@ read-only `railway service list --json` and newest `railway deployment list
 replica. It requires the exact `backbay-labs/.github` GitHub source on `main`,
 the externally accepted full commit, no image/local source, null root directory,
 no volumes or migration, exact source/effective manifests and property mapping,
-and caller-pinned deployment/image identity. The runtime result must bind the
-same deployment ID to the local accepted generation; the same Railway config
-deployed from older code cannot pass. `railway service status --json` is
-explicitly insufficient because it does not expose these effective fields.
+and a separately authenticated observation of the deployed image digest. The
+runtime result must bind the same deployment ID to the local accepted
+generation; the same Railway config deployed from older code cannot pass.
+`railway service status --json` is explicitly insufficient because it does not
+expose these effective fields.
+
+Railway's authenticated source-builder and control plane is the
+deployment-provenance trust root. That assumption is unavoidable here because
+Railway owns the source connection, build, deployment metadata, runtime
+environment, and secrets. The verifier checks separately authenticated CLI,
+Deployment Details, and live-runtime observations for consistency; it does not
+prove a cryptographic source-to-image theorem. A compromised or dishonest
+Railway control plane can fabricate self-consistent evidence that this verifier
+accepts. Stronger independent build provenance would require another trust
+domain, such as a separately operated builder plus registry transparency or a
+signature/attestation verified outside Railway. This package deliberately does
+not invent that unavailable authority. The pinned base-image digest and exact
+Docker context/COPY allowlist still constrain the reviewed build definition.
 
 Runtime variables are `GITHUB_APP_ID`, `GITHUB_WEBHOOK_SECRET`, and
 `GITHUB_APP_PRIVATE_KEY`; Railway supplies `PORT` and the system

@@ -156,11 +156,12 @@ class AppRulesetTests(unittest.TestCase):
         self.assertIn("Railway deployment health check is `/readyz`", runbook)
         self.assertNotIn("\n   railway service status --json \\", runbook)
         self.assertIn("verify_railway_effective_config.py", runbook)
-        self.assertNotIn("EXPECTED_IMAGE_DIGEST=$(jq", runbook)
+        self.assertNotIn("OBSERVED_DEPLOYED_IMAGE_DIGEST=$(jq", runbook)
         self.assertIn("Do not derive it from either JSON", runbook)
         self.assertIn("file passed to the verifier", runbook)
         self.assertIn(
-            "EXPECTED_IMAGE_DIGEST=sha256:EXACT_64_LOWERCASE_HEX_FROM_DEPLOYMENT_DETAILS",
+            "OBSERVED_DEPLOYED_IMAGE_DIGEST="
+            "sha256:EXACT_64_LOWERCASE_HEX_FROM_DEPLOYMENT_DETAILS",
             runbook,
         )
 
@@ -193,7 +194,7 @@ class AppRulesetTests(unittest.TestCase):
                 service_id=observed_cli_5_20_status["id"],
                 required_generation=generation.generation_digest(),
                 expected_commit="a" * 40,
-                expected_image_digest="sha256:" + "1" * 64,
+                observed_image_digest="sha256:" + "1" * 64,
             )
         runbook = (PACKAGE_ROOT / "RULESETS.md").read_text(encoding="utf-8")
         self.assertNotIn("\n   railway service status --json \\", runbook)
@@ -203,7 +204,7 @@ class AppRulesetTests(unittest.TestCase):
         service_id = "11111111-1111-1111-1111-111111111111"
         deployment_id = "22222222-2222-2222-2222-222222222222"
         expected_commit = "a" * 40
-        expected_image_digest = "sha256:" + "1" * 64
+        observed_image_digest = "sha256:" + "e" * 64
         service_list = [
             {
                 "id": service_id,
@@ -246,7 +247,7 @@ class AppRulesetTests(unittest.TestCase):
                     "branch": effective_config.EXPECTED_BRANCH,
                     "commitHash": expected_commit,
                     "configFile": "/railway.json",
-                    "imageDigest": expected_image_digest,
+                    "imageDigest": observed_image_digest,
                     "repo": effective_config.EXPECTED_REPOSITORY,
                     "rootDirectory": None,
                     "volumeMounts": [],
@@ -275,10 +276,45 @@ class AppRulesetTests(unittest.TestCase):
             service_id=service_id,
             required_generation=required_generation,
             expected_commit=expected_commit,
-            expected_image_digest=expected_image_digest,
+            observed_image_digest=observed_image_digest,
         )
         self.assertEqual(result["status"], "verified")
         self.assertEqual(result["generation"], required_generation)
+        self.assertEqual(result["image_digest"], observed_image_digest)
+
+        # All three documents above are fabricated but internally consistent.
+        # Railway necessarily owns the source builder, deployment metadata,
+        # runtime environment, and secrets, so this verifier must describe a
+        # Railway-authenticated consistency proof, never independent build
+        # provenance.
+        readme = (PACKAGE_ROOT / "README.md").read_text(encoding="utf-8")
+        runbook = (PACKAGE_ROOT / "RULESETS.md").read_text(encoding="utf-8")
+        provenance_contract = readme + runbook
+        normalized_provenance_contract = " ".join(provenance_contract.split())
+        self.assertIn(
+            "Railway's authenticated source-builder and control plane is the "
+            "deployment-provenance trust root",
+            normalized_provenance_contract,
+        )
+        self.assertIn(
+            "can fabricate self-consistent evidence that this verifier accepts",
+            normalized_provenance_contract,
+        )
+        self.assertIn(
+            "do not prove independent build provenance",
+            normalized_provenance_contract,
+        )
+        for false_claim in (
+            "proves independent build provenance",
+            "establishes independent build provenance",
+            "cryptographically proves the source-to-image relationship",
+            "independently proves the source-to-image relationship",
+        ):
+            self.assertNotIn(false_claim, normalized_provenance_contract)
+        self.assertNotIn("independently pinned image digest", provenance_contract)
+        self.assertNotIn("independently ties", provenance_contract)
+        self.assertNotIn("--image-digest", runbook)
+        self.assertIn("--observed-image-digest", runbook)
 
         service_drifts = {
             "second service": lambda document: document.append(copy.deepcopy(document[0])),
@@ -294,6 +330,9 @@ class AppRulesetTests(unittest.TestCase):
             ),
             "second region": lambda document: document[0]["regions"].append(
                 {"name": "europe-west4-drams3a", "configured": 1}
+            ),
+            "boolean region count": lambda document: document[0]["regions"][0].update(
+                {"configured": True}
             ),
             "extra replica": lambda document: document[0]["replicas"].update(
                 {"configured": 2, "running": 2, "total": 2}
@@ -320,7 +359,7 @@ class AppRulesetTests(unittest.TestCase):
                         service_id=service_id,
                         required_generation=required_generation,
                         expected_commit=expected_commit,
-                        expected_image_digest=expected_image_digest,
+                        observed_image_digest=observed_image_digest,
                     )
 
         for label, mutate in (
@@ -384,7 +423,7 @@ class AppRulesetTests(unittest.TestCase):
                         service_id=service_id,
                         required_generation=required_generation,
                         expected_commit=expected_commit,
-                        expected_image_digest=expected_image_digest,
+                        observed_image_digest=observed_image_digest,
                     )
 
         for manifest_name, section in (
@@ -404,8 +443,23 @@ class AppRulesetTests(unittest.TestCase):
                         service_id=service_id,
                         required_generation=required_generation,
                         expected_commit=expected_commit,
-                        expected_image_digest=expected_image_digest,
+                        observed_image_digest=observed_image_digest,
                     )
+
+        bool_as_integer = copy.deepcopy(deployment_list)
+        bool_as_integer[0]["meta"]["fileServiceManifest"]["deploy"][
+            "sleepApplication"
+        ] = 0
+        with self.assertRaises(effective_config.EvidenceError):
+            effective_config.verify_effective_configuration(
+                service_list,
+                bool_as_integer,
+                runtime_identity,
+                service_id=service_id,
+                required_generation=required_generation,
+                expected_commit=expected_commit,
+                observed_image_digest=observed_image_digest,
+            )
 
         changed_mapping = copy.deepcopy(deployment_list)
         changed_mapping[0]["meta"]["propertyFileMapping"]["attacker"] = "$.attacker"
@@ -417,7 +471,7 @@ class AppRulesetTests(unittest.TestCase):
                 service_id=service_id,
                 required_generation=required_generation,
                 expected_commit=expected_commit,
-                expected_image_digest=expected_image_digest,
+                observed_image_digest=observed_image_digest,
             )
 
         for changed_runtime in (
@@ -436,7 +490,7 @@ class AppRulesetTests(unittest.TestCase):
                     service_id=service_id,
                     required_generation=required_generation,
                     expected_commit=expected_commit,
-                    expected_image_digest=expected_image_digest,
+                    observed_image_digest=observed_image_digest,
                 )
 
         with self.assertRaises(effective_config.EvidenceError):
@@ -447,7 +501,7 @@ class AppRulesetTests(unittest.TestCase):
                 service_id=service_id,
                 required_generation="0" * 64,
                 expected_commit=expected_commit,
-                expected_image_digest=expected_image_digest,
+                observed_image_digest=observed_image_digest,
             )
 
     def test_image_context_is_an_exact_generation_bound_file_allowlist(self) -> None:
@@ -455,13 +509,27 @@ class AppRulesetTests(unittest.TestCase):
         dockerfile = (repository_root / "Dockerfile").read_text(encoding="utf-8")
 
         def copy_sources_for(contents: str) -> list[str]:
-            instructions = [
-                line.lstrip().split(maxsplit=1)[0].upper()
+            instruction_lines = [
+                line.strip()
                 for line in contents.splitlines()
                 if line.strip() and not line.lstrip().startswith("#")
             ]
+            instructions = [
+                line.split(maxsplit=1)[0].upper() for line in instruction_lines
+            ]
+            self.assertEqual(
+                [
+                    line
+                    for line in instruction_lines
+                    if line.split(maxsplit=1)[0].upper() == "FROM"
+                ],
+                [
+                    "FROM python:3.13.11-slim-bookworm@sha256:"
+                    "20080e807bfc404f8450b185cf0fc95d553462673598549613735f70a5b4d5d0"
+                ],
+            )
             self.assertNotIn("ADD", instructions)
-            self.assertNotRegex(contents, r"(?im)^\s*ONBUILD\s+ADD\s")
+            self.assertNotIn("ONBUILD", instructions)
             sources: list[str] = []
             for line in contents.splitlines():
                 if not line.startswith("COPY "):
@@ -477,6 +545,10 @@ class AppRulesetTests(unittest.TestCase):
             copy_sources_for(dockerfile + "\nADD attacker.py /app/\n")
         with self.assertRaises(AssertionError):
             copy_sources_for(dockerfile + "\n  onbuild add attacker.py /app/\n")
+        with self.assertRaises(AssertionError):
+            copy_sources_for(dockerfile + "\nFROM attacker.example/runtime:latest\n")
+        with self.assertRaises(AssertionError):
+            copy_sources_for(dockerfile + "\nONBUILD RUN attacker-command\n")
 
         expected_sources = {
             label

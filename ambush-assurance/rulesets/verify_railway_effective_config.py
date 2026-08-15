@@ -1,5 +1,10 @@
 #!/usr/bin/env python3
-"""Verify Railway's read-only effective deployment evidence for assurance."""
+"""Verify consistent Railway deployment evidence within Railway's trust boundary.
+
+Railway owns source build, deployment metadata, runtime, and secrets. This tool
+cross-checks separately authenticated observations; it cannot independently
+prove a source-to-image relationship against a dishonest Railway control plane.
+"""
 
 from __future__ import annotations
 
@@ -118,12 +123,29 @@ def _require_fields(
 ) -> None:
     for key, value in expected.items():
         actual = _field(document, key, label)
-        if actual != value:
+        if not _json_exact(actual, value):
             raise EvidenceError(f"{label}.{key} does not match the reviewed value")
 
 
+def _json_exact(actual: object, expected: object) -> bool:
+    if type(actual) is not type(expected):
+        return False
+    if isinstance(expected, dict):
+        if not isinstance(actual, dict) or actual.keys() != expected.keys():
+            return False
+        return all(_json_exact(actual[key], value) for key, value in expected.items())
+    if isinstance(expected, list):
+        if not isinstance(actual, list) or len(actual) != len(expected):
+            return False
+        return all(
+            _json_exact(actual_value, expected_value)
+            for actual_value, expected_value in zip(actual, expected, strict=True)
+        )
+    return actual == expected
+
+
 def _require_exact(document: object, expected: object, label: str) -> None:
-    if document != expected:
+    if not _json_exact(document, expected):
         raise EvidenceError(f"{label} is not the exact reviewed shape")
 
 
@@ -154,7 +176,7 @@ def verify_effective_configuration(
     service_id: str,
     required_generation: str,
     expected_commit: str,
-    expected_image_digest: str,
+    observed_image_digest: str,
 ) -> dict[str, object]:
     if RAILWAY_ID.fullmatch(service_id) is None:
         raise EvidenceError("expected Railway service ID is not a full lowercase UUID")
@@ -162,8 +184,10 @@ def verify_effective_configuration(
         raise EvidenceError("required assurance generation is not a SHA-256 digest")
     if COMMIT_HASH.fullmatch(expected_commit) is None:
         raise EvidenceError("expected source commit is not a full lowercase Git commit hash")
-    if IMAGE_DIGEST.fullmatch(expected_image_digest) is None:
-        raise EvidenceError("expected image identity is not a lowercase SHA-256 digest")
+    if IMAGE_DIGEST.fullmatch(observed_image_digest) is None:
+        raise EvidenceError(
+            "separately observed deployed image digest is not lowercase SHA-256"
+        )
     local_generation = generation_digest()
     if required_generation != local_generation:
         raise EvidenceError("required assurance generation does not match reviewed source")
@@ -246,8 +270,10 @@ def verify_effective_configuration(
     if _field(metadata, "configFile", "Railway metadata") != "/railway.json":
         raise EvidenceError("Railway deployment did not consume /railway.json")
     image_digest = _field(metadata, "imageDigest", "Railway metadata")
-    if image_digest != expected_image_digest:
-        raise EvidenceError("Railway deployment image does not match the accepted image identity")
+    if image_digest != observed_image_digest:
+        raise EvidenceError(
+            "Railway deployment image does not match the separate authenticated observation"
+        )
 
     source_manifest = _object(
         _field(metadata, "fileServiceManifest", "Railway metadata"),
@@ -306,7 +332,7 @@ def main() -> int:
     parser.add_argument("--service-id", required=True)
     parser.add_argument("--generation", required=True)
     parser.add_argument("--commit", required=True)
-    parser.add_argument("--image-digest", required=True)
+    parser.add_argument("--observed-image-digest", required=True)
     arguments = parser.parse_args()
     try:
         result = verify_effective_configuration(
@@ -316,7 +342,7 @@ def main() -> int:
             service_id=arguments.service_id,
             required_generation=arguments.generation,
             expected_commit=arguments.commit,
-            expected_image_digest=arguments.image_digest,
+            observed_image_digest=arguments.observed_image_digest,
         )
     except EvidenceError as error:
         parser.error(str(error))
