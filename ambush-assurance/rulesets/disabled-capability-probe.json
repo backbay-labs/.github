@@ -1,0 +1,30 @@
+{
+  "name": "CAPABILITY PROBE - disabled external workflow",
+  "target": "branch",
+  "enforcement": "disabled",
+  "bypass_actors": [],
+  "conditions": {
+    "ref_name": {
+      "include": [
+        "refs/heads/__ambush-required-workflow-capability-probe__"
+      ],
+      "exclude": []
+    }
+  },
+  "rules": [
+    {
+      "type": "workflows",
+      "parameters": {
+        "do_not_enforce_on_create": true,
+        "workflows": [
+          {
+            "path": ".github/workflows/ci.yml",
+            "ref": "refs/heads/main",
+            "repository_id": 1205258890,
+            "sha": "4de5f4588658e742efc38a873104e92f396d9d01"
+          }
+        ]
+      }
+    }
+  ]
+}

@@ -1,0 +1,17 @@
+**
+!Dockerfile.dockerignore
+!Dockerfile
+!railway.json
+!ambush-assurance/
+!ambush-assurance/check.py
+!ambush-assurance/generation.py
+!ambush-assurance/github-app-manifest.json
+!ambush-assurance/policy.toml
+!ambush-assurance/service.py
+!ambush-assurance/transitions.toml
+!ambush-assurance/canonical/
+!ambush-assurance/canonical/ci.yml
+!ambush-assurance/rulesets/
+!ambush-assurance/rulesets/render_app_ruleset.py
+!ambush-assurance/rulesets/render_branch_protection.py
+!ambush-assurance/rulesets/verify_railway_effective_config.py

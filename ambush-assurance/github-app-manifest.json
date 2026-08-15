@@ -1,0 +1,20 @@
+{
+  "name": "Backbay Ambush External Assurance",
+  "url": "https://github.com/backbay-labs/.github",
+  "hook_attributes": {
+    "url": "https://ambush-assurance.example.invalid/webhook",
+    "active": true
+  },
+  "description": "Externally anchored, bytes-only semantic assurance for backbay-labs/ambush.",
+  "public": false,
+  "request_oauth_on_install": false,
+  "default_events": [
+    "workflow_run"
+  ],
+  "default_permissions": {
+    "actions": "read",
+    "checks": "write",
+    "contents": "read",
+    "pull_requests": "read"
+  }
+}
