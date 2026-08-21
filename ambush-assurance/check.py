@@ -102,13 +102,30 @@ class Transition:
 
 
 @dataclasses.dataclass(frozen=True)
+class Bootstrap:
+    bootstrap_id: str
+    repository_id: int
+    pull_request: int | None
+    base_commit: str
+    head_commit: str
+    policy_digest: str
+    expires_at: dt.datetime
+    reason: str
+    review: str
+
+
+Authorization = Transition | Bootstrap
+
+
+@dataclasses.dataclass(frozen=True)
 class VerificationResult:
     base: SemanticSets
     candidate: SemanticSets
     added_invariants: frozenset[str]
     added_omissions: frozenset[str]
-    transition_id: str | None
-    transition_expires_at: dt.datetime | None
+    authorization_kind: str | None
+    authorization_id: str | None
+    authorization_expires_at: dt.datetime | None
 
 
 class Snapshot(Protocol):
@@ -116,6 +133,8 @@ class Snapshot(Protocol):
 
     label: str
     revision: str
+
+    def entries(self, paths: Sequence[str]) -> dict[str, TreeEntry]: ...
 
     def read_regular_blob(self, path: str) -> bytes: ...
 
@@ -486,21 +505,24 @@ def _utc_timestamp(value: object, label: str) -> dt.datetime:
     return parsed.astimezone(dt.timezone.utc)
 
 
-def load_transitions(path: Path) -> tuple[Transition, ...]:
+def load_authorizations(path: Path) -> tuple[Authorization, ...]:
     document = _load_toml_bytes(path.read_bytes(), os.fspath(path))
-    if document.get("schema_version") != 2:
-        raise _fail("transition policy schema_version must equal 2")
+    if document.get("schema_version") != 3:
+        raise _fail("authorization policy schema_version must equal 3")
     raw_transitions = document.get("transition", [])
     if not isinstance(raw_transitions, list):
-        raise _fail("transition policy transition must be an array of tables")
-    transitions: list[Transition] = []
+        raise _fail("authorization policy transition must be an array of tables")
+    raw_bootstraps = document.get("bootstrap", [])
+    if not isinstance(raw_bootstraps, list):
+        raise _fail("authorization policy bootstrap must be an array of tables")
+    authorizations: list[Authorization] = []
     seen_ids: set[str] = set()
     seen_targets: set[tuple[int, str, str, str]] = set()
-    for index, raw in enumerate(raw_transitions):
-        label = f"transition[{index}]"
-        if not isinstance(raw, dict):
-            raise _fail(f"{label} must be a table")
-        transition_id = raw.get("id")
+
+    def common_fields(
+        raw: dict[str, object], label: str
+    ) -> tuple[str, int, int | None, str, str, str, dt.datetime, str, str]:
+        authorization_id = raw.get("id")
         repository_id = raw.get("repository_id")
         pull_request = raw.get("pull_request")
         base_commit = raw.get("base_commit")
@@ -508,11 +530,11 @@ def load_transitions(path: Path) -> tuple[Transition, ...]:
         policy_digest = raw.get("policy_digest")
         reason = raw.get("reason")
         review = raw.get("review")
-        if not isinstance(transition_id, str) or not transition_id:
+        if not isinstance(authorization_id, str) or not authorization_id:
             raise _fail(f"{label}.id must be a non-empty string")
-        if transition_id in seen_ids:
-            raise _fail(f"duplicate transition ID: {transition_id}")
-        seen_ids.add(transition_id)
+        if authorization_id in seen_ids:
+            raise _fail(f"duplicate authorization ID: {authorization_id}")
+        seen_ids.add(authorization_id)
         if not isinstance(repository_id, int) or isinstance(repository_id, bool) or repository_id <= 0:
             raise _fail(f"{label}.repository_id must be a positive integer")
         if pull_request is not None and (
@@ -535,8 +557,38 @@ def load_transitions(path: Path) -> tuple[Transition, ...]:
             raise _fail(f"{label}.review must name an external review record")
         key = (repository_id, base_commit, head_commit, policy_digest)
         if key in seen_targets:
-            raise _fail(f"multiple transitions target repository/base/head/policy tuple {key}")
+            raise _fail(
+                "multiple authorizations target repository/base/head/policy tuple "
+                f"{key}"
+            )
         seen_targets.add(key)
+        return (
+            authorization_id,
+            repository_id,
+            pull_request,
+            base_commit,
+            head_commit,
+            policy_digest,
+            _utc_timestamp(raw.get("expires_at"), f"{label}.expires_at"),
+            reason,
+            review,
+        )
+
+    for index, raw in enumerate(raw_transitions):
+        label = f"transition[{index}]"
+        if not isinstance(raw, dict):
+            raise _fail(f"{label} must be a table")
+        (
+            transition_id,
+            repository_id,
+            pull_request,
+            base_commit,
+            head_commit,
+            policy_digest,
+            expires_at,
+            reason,
+            review,
+        ) = common_fields(raw, label)
         transition = Transition(
             transition_id=transition_id,
             repository_id=repository_id,
@@ -544,7 +596,7 @@ def load_transitions(path: Path) -> tuple[Transition, ...]:
             base_commit=base_commit,
             head_commit=head_commit,
             policy_digest=policy_digest,
-            expires_at=_utc_timestamp(raw.get("expires_at"), f"{label}.expires_at"),
+            expires_at=expires_at,
             remove_invariants=frozenset(
                 _string_list(raw.get("remove_invariants", []), f"{label}.remove_invariants")
             ),
@@ -566,8 +618,37 @@ def load_transitions(path: Path) -> tuple[Transition, ...]:
             raise _fail(f"{label} removes and adds the same invariant ID")
         if transition.remove_omissions & transition.add_omissions:
             raise _fail(f"{label} removes and adds the same omission ID")
-        transitions.append(transition)
-    return tuple(transitions)
+        authorizations.append(transition)
+
+    for index, raw in enumerate(raw_bootstraps):
+        label = f"bootstrap[{index}]"
+        if not isinstance(raw, dict):
+            raise _fail(f"{label} must be a table")
+        (
+            bootstrap_id,
+            repository_id,
+            pull_request,
+            base_commit,
+            head_commit,
+            policy_digest,
+            expires_at,
+            reason,
+            review,
+        ) = common_fields(raw, label)
+        authorizations.append(
+            Bootstrap(
+                bootstrap_id=bootstrap_id,
+                repository_id=repository_id,
+                pull_request=pull_request,
+                base_commit=base_commit,
+                head_commit=head_commit,
+                policy_digest=policy_digest,
+                expires_at=expires_at,
+                reason=reason,
+                review=review,
+            )
+        )
+    return tuple(authorizations)
 
 
 def _ids_from_mapping(contents: bytes, label: str) -> tuple[str, ...]:
@@ -716,7 +797,7 @@ def verify_execution_binding(snapshot: Snapshot, policy: Policy) -> None:
 
 
 def _select_transition(
-    transitions: Sequence[Transition],
+    authorizations: Sequence[Authorization],
     *,
     repository_id: int,
     base_commit: str,
@@ -726,8 +807,9 @@ def _select_transition(
 ) -> Transition | None:
     matches = [
         transition
-        for transition in transitions
-        if transition.repository_id == repository_id
+        for transition in authorizations
+        if isinstance(transition, Transition)
+        and transition.repository_id == repository_id
         and transition.base_commit == base_commit
         and transition.head_commit == head_commit
         and transition.policy_digest == policy_digest
@@ -742,10 +824,66 @@ def _select_transition(
     return transition
 
 
+def _select_bootstrap(
+    authorizations: Sequence[Authorization],
+    *,
+    repository_id: int,
+    base_commit: str,
+    head_commit: str,
+    policy_digest: str,
+    now: dt.datetime,
+) -> Bootstrap | None:
+    matches = [
+        bootstrap
+        for bootstrap in authorizations
+        if isinstance(bootstrap, Bootstrap)
+        and bootstrap.repository_id == repository_id
+        and bootstrap.base_commit == base_commit
+        and bootstrap.head_commit == head_commit
+        and bootstrap.policy_digest == policy_digest
+    ]
+    if len(matches) > 1:
+        raise _fail("multiple trusted bootstraps match this repository/base/head/policy tuple")
+    if not matches:
+        return None
+    bootstrap = matches[0]
+    if bootstrap.expires_at <= now:
+        raise _fail(
+            f"trusted bootstrap {bootstrap.bootstrap_id!r} expired at "
+            f"{bootstrap.expires_at.isoformat()}"
+        )
+    return bootstrap
+
+
+def verify_bootstrap_base_absence(snapshot: Snapshot, policy: Policy) -> None:
+    """Prove that an exact bootstrap base has no pre-existing semantic ledger."""
+
+    snapshot.reject_special_entries(policy.protected_prefixes)
+    semantic_parents = {
+        path.rsplit("/", 1)[0] for path in policy.artifacts.values() if "/" in path
+    }
+    existing_semantic_entries = snapshot.entries(sorted(semantic_parents))
+    if existing_semantic_entries:
+        raise _fail(
+            "bootstrap base contains a partial protected semantic ledger: "
+            f"{sorted(existing_semantic_entries)}"
+        )
+    execution_paths = (
+        policy.execution.mapping_script_path,
+        policy.execution.negative_script_path,
+    )
+    existing_execution_entries = snapshot.entries(execution_paths)
+    if existing_execution_entries:
+        raise _fail(
+            "bootstrap base contains a partial protected gate-script surface: "
+            f"{sorted(existing_execution_entries)}"
+        )
+
+
 def verify_snapshots(
     *,
     policy: Policy,
-    transitions: Sequence[Transition],
+    transitions: Sequence[Authorization],
     base: Snapshot,
     candidate: Snapshot,
     repository_id: int,
@@ -761,10 +899,44 @@ def verify_snapshots(
     if pull_request <= 0:
         raise _fail("pull request number must be positive")
     now = (now or dt.datetime.now(dt.timezone.utc)).astimezone(dt.timezone.utc)
-    base_sets = read_semantic_sets(base, policy)
+    bootstrap = _select_bootstrap(
+        transitions,
+        repository_id=repository_id,
+        base_commit=base.revision,
+        head_commit=candidate.revision,
+        policy_digest=policy.policy_digest,
+        now=now,
+    )
     candidate_sets = read_semantic_sets(candidate, policy)
     reject_reserved_check_spoof(candidate, policy)
     verify_execution_binding(candidate, policy)
+
+    if bootstrap is not None:
+        verify_bootstrap_base_absence(base, policy)
+        missing_invariants = policy.minimum.invariants - candidate_sets.invariants
+        extra_invariants = candidate_sets.invariants - policy.minimum.invariants
+        missing_omissions = policy.minimum.omissions - candidate_sets.omissions
+        extra_omissions = candidate_sets.omissions - policy.minimum.omissions
+        if missing_invariants or extra_invariants or missing_omissions or extra_omissions:
+            raise _fail(
+                "bootstrap candidate does not exactly establish the externally reviewed semantic floor: "
+                f"missing invariants={sorted(missing_invariants)} "
+                f"extra invariants={sorted(extra_invariants)} "
+                f"missing omissions={sorted(missing_omissions)} "
+                f"extra omissions={sorted(extra_omissions)}"
+            )
+        empty = SemanticSets(frozenset(), frozenset())
+        return VerificationResult(
+            empty,
+            candidate_sets,
+            candidate_sets.invariants,
+            candidate_sets.omissions,
+            "bootstrap",
+            bootstrap.bootstrap_id,
+            bootstrap.expires_at,
+        )
+
+    base_sets = read_semantic_sets(base, policy)
 
     missing_minimum_invariants = policy.minimum.invariants - base_sets.invariants
     missing_minimum_omissions = policy.minimum.omissions - base_sets.omissions
@@ -801,6 +973,7 @@ def verify_snapshots(
             added_omissions,
             None,
             None,
+            None,
         )
 
     if transition is None:
@@ -832,6 +1005,7 @@ def verify_snapshots(
         candidate_sets,
         added_invariants,
         added_omissions,
+        "transition",
         transition.transition_id,
         transition.expires_at,
     )
@@ -840,7 +1014,7 @@ def verify_snapshots(
 def verify(
     *,
     policy: Policy,
-    transitions: Sequence[Transition],
+    transitions: Sequence[Authorization],
     base_repository: Path,
     base_revision: str,
     candidate_repository: Path,
@@ -880,7 +1054,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     try:
         result = verify(
             policy=load_policy(arguments.policy),
-            transitions=load_transitions(arguments.transitions),
+            transitions=load_authorizations(arguments.transitions),
             base_repository=arguments.base_repository,
             base_revision=arguments.base_revision,
             candidate_repository=arguments.candidate_repository,
@@ -898,7 +1072,8 @@ def main(argv: Sequence[str] | None = None) -> int:
         f"omissions={len(result.candidate.omissions)}; "
         f"added invariants={sorted(result.added_invariants)}; "
         f"added omissions={sorted(result.added_omissions)}; "
-        f"transition={result.transition_id or 'none'}"
+        f"authorization="
+        f"{result.authorization_kind + ':' + result.authorization_id if result.authorization_id else 'none'}"
     )
     return 0
 

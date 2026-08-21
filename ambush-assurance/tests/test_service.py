@@ -541,7 +541,7 @@ class ServiceIntegrationTests(unittest.TestCase):
             f'negative_shell = {json.dumps(PINNED_SHELL)}\n',
             encoding="utf-8",
         )
-        self.transitions.write_text("schema_version = 2\n", encoding="utf-8")
+        self.transitions.write_text("schema_version = 3\n", encoding="utf-8")
         self.state = FakeGitHubState()
         base_files = _semantic_files({INVARIANT_A, INVARIANT_B}, {OMISSION_A})
         self.state.add_tree(BASE_SHA, base_files)
@@ -1174,8 +1174,9 @@ class ServiceIntegrationTests(unittest.TestCase):
             result = original_verify(*arguments, **keywords)
             return dataclasses.replace(
                 result,
-                transition_id="reviewed-transition",
-                transition_expires_at=expires,
+                authorization_kind="transition",
+                authorization_id="reviewed-transition",
+                authorization_expires_at=expires,
             )
 
         def delayed_empty_inventory(*arguments: object, **keywords: object):
@@ -1205,9 +1206,52 @@ class ServiceIntegrationTests(unittest.TestCase):
         self.assertIn("run_id=777", summary)
         self.assertIn(f"attempt={RUN_ATTEMPT}", summary)
         self.assertIn(f"merge_sha={MERGE_SHA}", summary)
-        self.assertIn("transition=none", summary)
+        self.assertIn("authorization=none", summary)
         self.assertIn(f"generation={self.application.generation_digest}", summary)
         self.assertNotIn(MAPPING_SCRIPT.decode(), summary)
+
+    def test_exact_bootstrap_promotes_through_github_snapshot_adapter(self) -> None:
+        self.state.add_tree(
+            BASE_SHA,
+            {".github/workflows/ci.yml": CI_WORKFLOW},
+        )
+        candidate_files = _semantic_files(
+            {INVARIANT_A, INVARIANT_B}, {OMISSION_A}
+        )
+        self.state.add_tree(HEAD_SHA, candidate_files, parents=[BASE_SHA])
+        self.state.add_tree(
+            MERGE_SHA,
+            candidate_files,
+            parents=[BASE_SHA, HEAD_SHA],
+        )
+        policy_digest = hashlib.sha256(self.policy.read_bytes()).hexdigest()
+        self.transitions.write_text(
+            "schema_version = 3\n\n"
+            "[[bootstrap]]\n"
+            'id = "fixture-initial-floor"\n'
+            f"repository_id = {service.REPOSITORY_ID}\n"
+            "pull_request = 17\n"
+            f'base_commit = "{BASE_SHA}"\n'
+            f'head_commit = "{HEAD_SHA}"\n'
+            f'policy_digest = "{policy_digest}"\n'
+            'expires_at = "2099-01-01T00:00:00Z"\n'
+            'reason = "Establish the first externally reviewed semantic floor."\n'
+            'review = "https://github.com/backbay-labs/.github/pull/999"\n',
+            encoding="utf-8",
+        )
+        self.application.close(timeout=5)
+        self.application = service.WebhookApplication(self.config)
+        self.assertTrue(self.application.refresh_readiness())
+        self.state.requests.clear()
+
+        status, response = self.handle_workflow()
+
+        self.assertEqual((status, response["conclusion"]), (200, "success"))
+        [check] = self.app_checks()
+        self.assertIn(
+            "authorization=bootstrap:fixture-initial-floor",
+            check["output"]["summary"],
+        )
 
     def test_check_total_count_mismatch_fails_without_write(self) -> None:
         self.state.check_total_override = 1

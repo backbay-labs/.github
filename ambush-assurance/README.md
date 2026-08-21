@@ -266,15 +266,47 @@ enable insecure loopback before the App JWT is sent. Tests inject a fake origin
 and explicit loopback permission directly through `Config`, never through the
 production environment loader. GitHub Enterprise base paths are not supported.
 
-## Current activation blocker
+## Current activation state
 
-This generic commit is deliberately non-activatable. `canonical/ci.yml` is a
-minimal topology fixture, not Ambush's complete `ci.yml`. After the dedicated
-jobs are independently accepted in Ambush, a separate activation commit must
-replace the fixture with the exact complete workflow, update its derived
-`workflow_sha256`, and repin any intentionally changed script bytes. The
-ruleset must then be rendered from that exact activation commit so its required
-context matches the deployed generation.
+This activation generation pins the exact complete Ambush `ci.yml` and both
+executable assurance scripts from accepted Ambush head
+`59515fd470f247ea16c1ae98102891d50d0228b3`. Hosted run `32514337541`
+completed all 14 jobs successfully, including the dedicated mapping and
+negative-registry jobs. The manifest webhook is bound to the reserved Railway
+service origin. The remaining activation sequence is to register and install
+the private App, create the App-pinned generation ruleset, merge this external
+policy, connect Railway to that exact accepted external commit, and prove the
+deployed generation before issuing a required check.
+
+## One-shot initial-floor bootstrap
+
+The first Ambush PR that introduces the protected semantic ledger has no
+ledger-bearing base to compare. That is not an excuse to treat a missing base
+as an empty trusted floor. Initial establishment requires a separately reviewed
+and short-lived `[[bootstrap]]` record in `transitions.toml`, bound to the exact
+repository ID, base SHA, head SHA, and `policy.toml` digest.
+
+```toml
+[[bootstrap]]
+id = "ambush-pr-2-initial-phase-285-floor"
+repository_id = 1205258890
+pull_request = 2
+base_commit = "0123456789abcdef0123456789abcdef01234567"
+head_commit = "89abcdef0123456789abcdef0123456789abcdef"
+policy_digest = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+expires_at = "2026-09-01T00:00:00Z"
+reason = "Establish the first externally reviewed semantic floor."
+review = "https://github.com/backbay-labs/.github/pull/46"
+```
+
+The bootstrap path proves that the base contains no file under the configured
+semantic-artifact parents and neither protected gate script. A partial ledger
+fails closed. The candidate must exactly equal the externally reviewed minimum
+sets, match the canonical workflow and script bytes, and satisfy every ordinary
+candidate-side structural check. A bootstrap cannot authorize extra IDs, a
+different head, a different base, a different policy, or a check written after
+its issuance deadline. Delete the spent record and rotate the generation after
+the establishing Ambush PR merges.
 
 ## Reviewed non-monotonic transition
 
@@ -327,6 +359,8 @@ The suite constructs temporary Git repositories and covers:
 - a monotonic invariant addition;
 - a coherent candidate rewrite of checker, map, registry, and universe;
 - a same-name Actions check spoof;
+- exact first-floor bootstrap plus missing, partial, expired, and replayed
+  bootstrap failures;
 - deletion/rename with and without a reviewed transition;
 - transition replay against another base;
 - symlink and submodule substitution on protected paths;

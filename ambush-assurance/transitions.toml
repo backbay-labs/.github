@@ -1,5 +1,6 @@
-# Non-monotonic changes require a short-lived record merged in this trusted
-# repository before the matching Ambush pull request can pass.  Keep this file
-# empty during normal additive work.  See README.md for the exact record shape.
+# Initial-floor establishment and non-monotonic changes require short-lived
+# records merged in this trusted repository before the matching Ambush pull
+# request can pass. Keep this file empty during normal additive work. See
+# README.md for the exact record shapes.
 
-schema_version = 2
+schema_version = 3

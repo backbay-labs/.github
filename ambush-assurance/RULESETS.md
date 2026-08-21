@@ -41,17 +41,17 @@ It subscribes only to `workflow_run` and is private. `pull_requests:read`
 remains necessary to resolve each exact run to a live base/head/test-merge
 identity. Install it only on Ambush. No OAuth user authorization is requested.
 
-## Activation blocker: canonical whole-workflow bytes are not final
+## Activation bytes accepted
 
-This generic package deliberately carries a minimal topology fixture rather
-than Ambush's complete CI workflow:
+This activation generation carries Ambush's complete CI workflow and scripts
+from exact accepted head `59515fd470f247ea16c1ae98102891d50d0228b3`:
 
-- canonical scaffold SHA-256:
-  `b4b50e17fb35c73333dd091515c8b2242431f852850b085b67c292ce51f2d269`
+- canonical workflow SHA-256:
+  `d2efb24c6c1c167c40483e6b1587c16dc9e8e6439a44ecd6b81d9d2557f55d4c`
 - mapping script SHA-256:
-  `ef84337e1c46b418951a2b2f085e7cbec911c9c4e65b9e0eef0c84925586c6c3`
+  `afec972367a89f528f246858eaca42411f954ee8ba5c73a20c5c141b2ebb6b19`
 - negative-registry script SHA-256:
-  `9ad402a3a5031f1d67686633d0804cab48dee17ff5766e5c264d0381b7fe4723`
+  `fadae82f358aba789bd505f52d0ee991d7318353e8f693d78f3b8963f85bfce9`
 
 Activation requires Ambush's exact complete `ci.yml`, including distinct
 `mapping-contract` and `negative-registry-contract` job IDs. Their job-level
@@ -66,13 +66,10 @@ executable-mode script, on a fresh `ubuntu-24.04` runner, using this exact shell
 ```
 
 The exact run scalars are `tools/check-mapping.sh` and
-`tools/check-negative-registry.sh`. Therefore the package is intentionally
-fail-closed and must not be activated until:
-
-1. an Ambush PR creates those two dedicated, unconditional jobs; and
-2. a separately reviewed `.github` activation commit replaces
-   `canonical/ci.yml` with the exact complete resulting workflow, updates the
-   derived SHA-256, and repins scripts only if their bytes intentionally move.
+`tools/check-negative-registry.sh`. The accepted Ambush workflow contains both
+dedicated unconditional jobs and hosted run `32514337541` proved them on the
+exact accepted head. This separate activation change replaces the scaffold,
+updates the derived digest, and pins both final executable scripts.
 
 ## Deployment and activation order
 
@@ -82,9 +79,8 @@ These are future authorized steps, not commands executed by this package:
    connecting a source or deploying the assurance image. Do not use
    `railway up`: a local/CLI deployment has no GitHub commit identity. The
    production environment must contain only this service and no volume.
-2. Replace `https://ambush-assurance.example.invalid/webhook` in
-   `github-app-manifest.json` with the Railway public origin plus `/webhook`,
-   register the private App, and record the returned numeric App `id`, PEM, and
+2. The manifest now names the reserved Railway public origin plus `/webhook`.
+   Register the private App and record the returned numeric App `id`, PEM, and
    webhook secret. Install it only on `backbay-labs/ambush`.
 3. After the topology blocker is fixed and its exact bytes are pinned, render
    and review the G2-only ruleset from the exact activation commit. Create that
@@ -335,6 +331,19 @@ The service handles only `workflow_run:completed`, not `merge_group`. Do not
 enable GitHub merge queue without adding and testing a separate merge-group
 binding design.
 
+## One-shot initial-floor activation path
+
+The first protected Ambush change must use an exact `[[bootstrap]]` record in
+`transitions.toml`. Merge that external authorization before deploying its
+generation. The record binds the repository ID, exact pre-ledger base, exact
+candidate head, exact policy digest, and expiry. The verifier additionally
+requires the base semantic-artifact parents and both protected gate scripts to
+be absent, then requires the candidate semantic sets to equal the external
+minimum exactly. Any partial base, byte mismatch, extra semantic ID, replay,
+or expired authorization leaves the required check absent. After the Ambush
+change merges, remove the record and rotate the generation with the same G1+G2
+bridge sequence used for other generation changes.
+
 ## Two-step non-monotonic review path
 
 An invariant deletion or rename cannot be authorized in the Ambush PR. First:
@@ -403,4 +412,7 @@ a fork PR and verify all of the following at the exact head SHA:
 - a protected symlink, gitlink, API fault, or truncated tree leaves it absent;
 - an exact reviewed base/head/policy-bound transition permits only its declared
   rename and cannot initiate a success after its issuance deadline;
+- an exact reviewed bootstrap establishes only the first exact floor from an
+  empty ledger; partial, expanded, expired, or replayed bootstraps leave it
+  absent;
 - moving `main` or the PR head requires a new exact workflow success.

@@ -161,7 +161,7 @@ class GitFixture:
             f'negative_shell = {json.dumps(PINNED_SHELL)}\n',
             encoding="utf-8",
         )
-        self.transitions_path.write_text("schema_version = 2\n", encoding="utf-8")
+        self.transitions_path.write_text("schema_version = 3\n", encoding="utf-8")
 
     def write_transition(
         self,
@@ -177,7 +177,7 @@ class GitFixture:
     ) -> None:
         digest = policy_digest or hashlib.sha256(self.policy_path.read_bytes()).hexdigest()
         self.transitions_path.write_text(
-            "schema_version = 2\n\n"
+            "schema_version = 3\n\n"
             "[[transition]]\n"
             'id = "fixture-reviewed-rename"\n'
             "repository_id = 1205258890\n"
@@ -195,6 +195,40 @@ class GitFixture:
             encoding="utf-8",
         )
 
+    def write_bootstrap(
+        self,
+        *,
+        base_commit: str,
+        head_commit: str,
+        expires_at: str = "2099-01-01T00:00:00Z",
+        pull_request: int = 17,
+        policy_digest: str | None = None,
+    ) -> None:
+        digest = policy_digest or hashlib.sha256(self.policy_path.read_bytes()).hexdigest()
+        self.transitions_path.write_text(
+            "schema_version = 3\n\n"
+            "[[bootstrap]]\n"
+            'id = "fixture-initial-floor"\n'
+            "repository_id = 1205258890\n"
+            f"pull_request = {pull_request}\n"
+            f"base_commit = {json.dumps(base_commit)}\n"
+            f"head_commit = {json.dumps(head_commit)}\n"
+            f"policy_digest = {json.dumps(digest)}\n"
+            f"expires_at = {json.dumps(expires_at)}\n"
+            'reason = "Establish the first externally reviewed semantic floor."\n'
+            'review = "https://github.com/backbay-labs/.github/pull/999"\n',
+            encoding="utf-8",
+        )
+
+    def remove_semantic_ledger(self) -> None:
+        self.git(
+            "rm",
+            "-r",
+            "docs/assurance",
+            "tools/check-mapping.sh",
+            "tools/check-negative-registry.sh",
+        )
+
     def commit(self, message: str) -> str:
         self.git("add", "-A")
         self.git("commit", "-m", message, "--no-gpg-sign")
@@ -209,7 +243,7 @@ class GitFixture:
     ) -> assurance.VerificationResult:
         return assurance.verify(
             policy=assurance.load_policy(self.policy_path),
-            transitions=assurance.load_transitions(self.transitions_path),
+            transitions=assurance.load_authorizations(self.transitions_path),
             base_repository=self.repository,
             base_revision=base,
             candidate_repository=self.repository,
@@ -237,7 +271,93 @@ class ExternalAssuranceTests(unittest.TestCase):
         result = self.fixture.verify(self.base, candidate)
 
         self.assertEqual(result.added_invariants, frozenset({INVARIANT_C}))
-        self.assertIsNone(result.transition_id)
+        self.assertIsNone(result.authorization_id)
+
+    def test_exact_bootstrap_establishes_first_externally_reviewed_floor(self) -> None:
+        self.fixture.remove_semantic_ledger()
+        empty_base = self.fixture.commit("base before semantic ledger")
+        self.fixture.write_semantics({INVARIANT_A, INVARIANT_B}, {OMISSION_A})
+        candidate = self.fixture.commit("establish reviewed semantic floor")
+        self.fixture.write_bootstrap(base_commit=empty_base, head_commit=candidate)
+
+        result = self.fixture.verify(empty_base, candidate)
+
+        self.assertEqual(result.authorization_kind, "bootstrap")
+        self.assertEqual(result.authorization_id, "fixture-initial-floor")
+        self.assertEqual(result.base, assurance.SemanticSets(frozenset(), frozenset()))
+
+    def test_missing_base_ledger_fails_without_exact_bootstrap(self) -> None:
+        self.fixture.remove_semantic_ledger()
+        empty_base = self.fixture.commit("base before semantic ledger")
+        self.fixture.write_semantics({INVARIANT_A, INVARIANT_B}, {OMISSION_A})
+        candidate = self.fixture.commit("establish unreviewed semantic floor")
+
+        with self.assertRaisesRegex(assurance.VerificationError, "required protected path is missing"):
+            self.fixture.verify(empty_base, candidate)
+
+    def test_bootstrap_cannot_be_reused_for_another_head(self) -> None:
+        self.fixture.remove_semantic_ledger()
+        empty_base = self.fixture.commit("base before semantic ledger")
+        self.fixture.write_semantics({INVARIANT_A, INVARIANT_B}, {OMISSION_A})
+        candidate = self.fixture.commit("establish reviewed semantic floor")
+        self.fixture.write_bootstrap(base_commit=empty_base, head_commit="f" * 40)
+
+        with self.assertRaisesRegex(assurance.VerificationError, "required protected path is missing"):
+            self.fixture.verify(empty_base, candidate)
+
+    def test_bootstrap_rejects_partial_base_ledger(self) -> None:
+        self.fixture.remove_semantic_ledger()
+        self.fixture.write("docs/assurance/legacy.md", "partial ledger\n")
+        partial_base = self.fixture.commit("partial semantic ledger")
+        self.fixture.write_semantics({INVARIANT_A, INVARIANT_B}, {OMISSION_A})
+        candidate = self.fixture.commit("establish reviewed semantic floor")
+        self.fixture.write_bootstrap(base_commit=partial_base, head_commit=candidate)
+
+        with self.assertRaisesRegex(assurance.VerificationError, "partial protected semantic ledger"):
+            self.fixture.verify(partial_base, candidate)
+
+    def test_bootstrap_rejects_candidate_above_or_below_exact_floor(self) -> None:
+        self.fixture.remove_semantic_ledger()
+        empty_base = self.fixture.commit("base before semantic ledger")
+        self.fixture.write_semantics(
+            {INVARIANT_A, INVARIANT_B, INVARIANT_C}, {OMISSION_A}
+        )
+        candidate = self.fixture.commit("establish expanded semantic floor")
+        self.fixture.write_bootstrap(base_commit=empty_base, head_commit=candidate)
+
+        with self.assertRaisesRegex(assurance.VerificationError, "does not exactly establish"):
+            self.fixture.verify(empty_base, candidate)
+
+    def test_expired_bootstrap_fails_before_reading_absent_base_ledger(self) -> None:
+        self.fixture.remove_semantic_ledger()
+        empty_base = self.fixture.commit("base before semantic ledger")
+        self.fixture.write_semantics({INVARIANT_A, INVARIANT_B}, {OMISSION_A})
+        candidate = self.fixture.commit("establish reviewed semantic floor")
+        self.fixture.write_bootstrap(
+            base_commit=empty_base,
+            head_commit=candidate,
+            expires_at="2026-08-15T00:00:00Z",
+        )
+
+        with self.assertRaisesRegex(assurance.VerificationError, "trusted bootstrap.*expired"):
+            self.fixture.verify(empty_base, candidate)
+
+    def test_spent_bootstrap_does_not_affect_later_monotonic_change(self) -> None:
+        self.fixture.remove_semantic_ledger()
+        empty_base = self.fixture.commit("base before semantic ledger")
+        self.fixture.write_semantics({INVARIANT_A, INVARIANT_B}, {OMISSION_A})
+        established = self.fixture.commit("establish reviewed semantic floor")
+        self.fixture.write_bootstrap(base_commit=empty_base, head_commit=established)
+        self.fixture.verify(empty_base, established)
+        self.fixture.write_semantics(
+            {INVARIANT_A, INVARIANT_B, INVARIANT_C}, {OMISSION_A}
+        )
+        candidate = self.fixture.commit("extend established floor")
+
+        result = self.fixture.verify(established, candidate)
+
+        self.assertIsNone(result.authorization_id)
+        self.assertEqual(result.added_invariants, frozenset({INVARIANT_C}))
 
     def test_coherent_local_checker_map_registry_and_universe_rewrite_cannot_authorize_removal(self) -> None:
         self.fixture.write_semantics({INVARIANT_A}, {OMISSION_A})
@@ -283,7 +403,7 @@ class ExternalAssuranceTests(unittest.TestCase):
 
         result = self.fixture.verify(self.base, candidate)
 
-        self.assertEqual(result.transition_id, "fixture-reviewed-rename")
+        self.assertEqual(result.authorization_id, "fixture-reviewed-rename")
 
     def test_transition_cannot_be_reused_for_another_base(self) -> None:
         self.fixture.write_semantics({INVARIANT_A, INVARIANT_B, INVARIANT_C}, {OMISSION_A})
@@ -313,7 +433,7 @@ class ExternalAssuranceTests(unittest.TestCase):
 
         result = self.fixture.verify(self.base, candidate, pull_request=999)
 
-        self.assertEqual(result.transition_id, "fixture-reviewed-rename")
+        self.assertEqual(result.authorization_id, "fixture-reviewed-rename")
 
     def test_transition_cannot_be_reused_for_another_head_or_policy_digest(self) -> None:
         self.fixture.write_semantics({INVARIANT_A, INVARIANT_C}, {OMISSION_A})
@@ -451,7 +571,7 @@ class PackageContractTests(unittest.TestCase):
         self.assertEqual(len(policy.minimum.omissions), 5)
         self.assertEqual(
             policy.execution.workflow_sha256,
-            "b4b50e17fb35c73333dd091515c8b2242431f852850b085b67c292ce51f2d269",
+            "d2efb24c6c1c167c40483e6b1587c16dc9e8e6439a44ecd6b81d9d2557f55d4c",
         )
         self.assertEqual(policy.execution.mapping_job_name, "mapping-contract")
         self.assertEqual(policy.execution.negative_job_name, "negative-registry-contract")

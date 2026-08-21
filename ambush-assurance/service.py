@@ -37,7 +37,7 @@ from check import (
     _require_sha,
     _validate_policy_path,
     load_policy,
-    load_transitions,
+    load_authorizations,
     verify_execution_binding,
     verify_snapshots,
 )
@@ -1084,7 +1084,7 @@ class WebhookApplication:
             raise ServiceError("GitHub App private key did not produce a valid JWT shape")
         self.api = api or GitHubApi(config)
         self.policy: Policy = load_policy(config.policy_path)
-        self.transitions = load_transitions(config.transitions_path)
+        self.transitions = load_authorizations(config.transitions_path)
         if self.policy.repository != REPOSITORY or self.policy.repository_id != REPOSITORY_ID:
             raise ServiceError("trusted policy is not bound to the hard-coded Ambush repository identity")
         try:
@@ -1613,12 +1613,12 @@ class WebhookApplication:
         external_id: str,
         summary: str,
         budget: GitHubWorkBudget,
-        transition_expires_at: dt.datetime | None,
+        authorization_expires_at: dt.datetime | None,
     ) -> None:
         matches = self._list_checks(token, head_sha, external_id, budget)
         if not matches:
             budget.reserve_check_writes(1)
-            self._require_transition_write_window(transition_expires_at, budget)
+            self._require_authorization_write_window(authorization_expires_at, budget)
             response = self.api.request_json(
                 "POST",
                 "/repos/backbay-labs/ambush/check-runs",
@@ -1639,7 +1639,7 @@ class WebhookApplication:
         ]
         budget.reserve_check_writes(len(pending))
         for check in pending:
-            self._require_transition_write_window(transition_expires_at, budget)
+            self._require_authorization_write_window(authorization_expires_at, budget)
             check_id = _positive_int(check.get("id"), "check_run.id")
             self.api.request_json(
                 "PATCH",
@@ -1651,19 +1651,19 @@ class WebhookApplication:
                 response_limit=MAX_CHECK_WRITE_RESPONSE_BYTES,
             )
 
-    def _require_transition_write_window(
+    def _require_authorization_write_window(
         self,
-        transition_expires_at: dt.datetime | None,
+        authorization_expires_at: dt.datetime | None,
         budget: GitHubWorkBudget,
     ) -> None:
-        if transition_expires_at is None:
+        if authorization_expires_at is None:
             return
         now = dt.datetime.now(dt.timezone.utc)
-        remaining_ttl = (transition_expires_at - now).total_seconds()
+        remaining_ttl = (authorization_expires_at - now).total_seconds()
         bounded_write_seconds = budget.timeout(MIN_TRANSITION_WRITE_TTL_SECONDS)
         if remaining_ttl <= bounded_write_seconds:
             raise VerificationError(
-                "trusted transition lacks enough unexpired TTL to issue the required check"
+                "trusted authorization lacks enough unexpired TTL to issue the required check"
             )
 
     def _pull_request(
@@ -1942,7 +1942,8 @@ class WebhookApplication:
                 f"{len(result.candidate.omissions)} omissions on the exact head; the test merge "
                 "bound the exact base/head and protected execution artifacts. "
                 f"run_id={run_id} attempt={run_attempt} merge_sha={pull_request.merge_sha} "
-                f"transition={result.transition_id or 'none'} "
+                f"authorization="
+                f"{result.authorization_kind + ':' + result.authorization_id if result.authorization_id else 'none'} "
                 f"generation={self.generation_digest}"
             )
             self._publish_success(
@@ -1951,7 +1952,7 @@ class WebhookApplication:
                 self._external_id(pull_request.base_sha, head_sha),
                 summary,
                 budget,
-                result.transition_expires_at,
+                result.authorization_expires_at,
             )
             return 200, {"status": "completed", "conclusion": "success", "head_sha": head_sha}
         except RateCapacityError:

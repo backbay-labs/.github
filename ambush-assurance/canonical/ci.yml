@@ -1,25 +1,637 @@
 name: CI
-on: [pull_request]
+
+on:
+  push:
+    branches:
+      - main
+  pull_request:
+    branches:
+      - main
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_TARGET_DIR: ${{ github.workspace }}/target/ci
+
 jobs:
+  # Phase 285 runs these gates on separate fresh hosted runners. Each job has
+  # only the pinned credential-free checkout before the gate, and its explicit
+  # custom shell makes /usr/bin/env the first child instead of a PATH-resolved
+  # default Bash. This prevents earlier repository commands, caches,
+  # GITHUB_ENV, or GITHUB_PATH from affecting either gate's bootstrap.
+  # Two warm local clean-launch runs of the preceding 179-self-test registry gate
+  # took 89.73s and 78.19s wall clock (38.51/38.17s user, 16.18/15.26s sys) on
+  # Darwin 25.4.0 arm64 with rustc 1.97.1 on 2026-08-15. The current gate adds four
+  # lexical workflow-name mutations and fourteen governance-assurance mutations; it
+  # also executes the exact 94-case single-governor gate inside the protected
+  # contract. These are local observations, not a CI estimate; compiled
+  # actual-source mutations dominate.
   mapping-contract:
     name: mapping-contract (${{ github.sha }})
     runs-on: ubuntu-24.04
     steps:
-      - name: Checkout
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+      - name: Checkout the candidate without persisted credentials
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
         with:
           persist-credentials: false
-      - name: Mapping gate
+
+      - name: Check the invariant map against the source markers
         shell: /usr/bin/env -i PATH=/usr/bin:/bin:/usr/sbin:/sbin /bin/bash --noprofile --norc -e -o pipefail {0}
         run: tools/check-mapping.sh
+
   negative-registry-contract:
     name: negative-registry-contract (${{ github.sha }})
     runs-on: ubuntu-24.04
     steps:
-      - name: Checkout
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+      - name: Checkout the candidate without persisted credentials
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
         with:
           persist-credentials: false
-      - name: Negative registry gate
+
+      - name: Check every mapped invariant has a falsifying negative test
         shell: /usr/bin/env -i PATH=/usr/bin:/bin:/usr/sbin:/sbin /bin/bash --noprofile --norc -e -o pipefail {0}
         run: tools/check-negative-registry.sh
+
+  fmt:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Cache cargo home
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry/index/
+            ~/.cargo/registry/cache/
+            ~/.cargo/git/db/
+            ~/.cargo/git/checkouts/
+          key: cargo-home-sources-v1-${{ runner.os }}-${{ hashFiles('**/Cargo.lock') }}
+          restore-keys: |
+            cargo-home-sources-v1-${{ runner.os }}-
+
+      - name: Install Rust stable
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt
+
+      - name: Check formatting
+        run: cargo fmt --all -- --check
+
+  panic-contract:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          # `fetch-depth: 0` for the visibility baseline check at the end of this
+          # job: it compares declarations against the phase-282 baseline commit
+          # 742206d, and the default depth-1 checkout does not contain it. The
+          # script fails loudly rather than passing when the commit is missing,
+          # so a shallow clone here is a red job, not a silent one.
+          fetch-depth: 0
+
+      - name: Cache cargo home
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry/index/
+            ~/.cargo/registry/cache/
+            ~/.cargo/git/db/
+            ~/.cargo/git/checkouts/
+          key: cargo-home-sources-v1-${{ runner.os }}-${{ hashFiles('**/Cargo.lock') }}
+          restore-keys: |
+            cargo-home-sources-v1-${{ runner.os }}-
+
+      - name: Install Rust stable
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Check runtime panic contract
+        run: bash tools/check-runtime-panic-contract.sh
+
+      # No toolchain needed; kept in this job because it is a fast static check.
+      # A live Ed25519 seed sat tracked at rulesets/data/agent-keys/ from 69814a4
+      # until the repo went public, and no gate looked for it.
+      - name: Check for committed key material
+        run: bash tools/check-no-committed-keys.sh
+
+      # INCFIX-03. No toolchain needed; another fast static check. `#[path =
+      # "x.inc"]` pulls real Rust into a crate that rust-analyzer and every
+      # LOC/complexity tool skip, because they find code by globbing `*.rs` --
+      # which is how crates/swarm-cli/src/core.inc reached 5,394 lines without
+      # showing up in any size measurement. (rustc, clippy and rustfmt DO follow
+      # `#[path]`; that file is fully formatted. See the script header.) Phase 281
+      # converted the single-owner ones; this keeps new ones out. core.inc itself
+      # is a single dated allowlist entry, deferred to phase 282.
+      - name: Check for non-.rs Rust source
+        run: bash tools/check-no-include-files.sh
+
+      # SPLIT-05. Phase 282's no-widening invariant, re-baselined at the three
+      # widenings ADR 0006 records and accepts, and enforced instead of asserted:
+      # an item that was `pub(crate)`/`pub(super)`/`pub(in ...)` at 742206d and is
+      # `pub` now fails this step unless it is one of the three. `pub` on a crate
+      # is public API forever, so the fourth one is worth a review rather than a
+      # commit message. Needs history -- see `fetch-depth: 0` on this job's
+      # checkout.
+      - name: Check visibility baseline
+        run: bash tools/check-visibility-baseline.sh
+
+      # Task #15. Three check scripts existed for months and were invoked by no
+      # workflow at all, and tools/verify-release-hardening.sh -- which proves
+      # the flags that harden the two binaries the container ships -- had never
+      # run anywhere. Nothing detected any of it; a human read the directory.
+      #
+      # A gate that never runs is not a gate. This makes the omission mechanical
+      # rather than something someone has to notice. No toolchain needed beyond
+      # python3, so it belongs in this job for the reason stated at the top of
+      # it: fast static checks live here.
+      #
+      # It is NOT a grep. `grep -q tools/x.sh .github/workflows/*.yml` counts a
+      # comment, an `on: paths:` filter and a step under `if: false` as "wired";
+      # this walks jobs -> steps -> `run:` scalars, and only a real command
+      # counts. Counting a name-match as a behaviour-match is the pattern
+      # .planning/STATE.md records three times.
+      - name: Check every gate script is wired into a workflow
+        run: bash tools/check-gates-wired.sh
+
+      # TCBOUND-03 / TCBOUND-04. `swarm-policy`, `swarm-crypto` and
+      # `swarm-spine` are the trusted computing base (ADR 0009): if any of the
+      # three is wrong, every other assurance in the system is decoration. They
+      # were dependency-clean by review attention and by nothing else, with six
+      # milestones of capability queued to be built around them.
+      #
+      # In THIS job, not `build`, because it needs no build artifacts -- it
+      # reads `cargo metadata`, which resolves without compiling -- and because
+      # this job is where the fast static checks live. It does need the
+      # toolchain, which this job already installs. Measured 6.3s wall clock in
+      # a warm worktree, ten `cargo metadata` runs included.
+      #
+      # It is not a manifest grep. Rule 3 reads the RESOLVED normal graph, which
+      # is how it catches a transport that arrives through `swarm-core` without
+      # any TCB manifest changing -- the case ADR 0008 shows a declared-edge
+      # reading cannot see. The rule-by-rule declared/resolved ruling, and the
+      # one measured deviation the shipped tree already carries
+      # (`swarm-spine -> swarm-response -> reqwest -> hyper`), are in ADR 0009.
+      #
+      # THE FIXTURE IS THE POINT. A layering script that has never been observed
+      # to fail is the eleventh entry in .planning/STATE.md's defect catalogue.
+      # Every invocation generates a real miniature cargo workspace, runs the
+      # SAME rule engine with the SAME policy and baseline over it, proves the
+      # clean fixture exits 0, then breaks it ten ways and proves each break is
+      # caught with the right diagnostic. Five of the ten are cases cargo
+      # itself accepts (dev/build cycles, a normal allow-list escape, and
+      # transitive transport edges),
+      # so they are violations nothing else in this pipeline would reject.
+      - name: Check the trusted-computing-base layering boundary
+        run: bash tools/check-workspace-layering.sh
+
+      # BFT-03 / phase 321 criterion 3. The criterion reads "no production path
+      # holds more than one governor signing key in memory" and names no method
+      # of checking it, which makes it satisfiable by assertion -- the exact
+      # pattern phase 321 exists to repair.
+      #
+      # This is the WEAKEST of the three mechanisms and its header says so. The
+      # type (`LocalGovernorKey`, no `SigningKey` accessor) and the test
+      # (`register_governor` returns Err on a second distinct key) are the
+      # guarantee; this gate scans the three governance signing paths and pins
+      # the shipped opaque-handle source, impl, and public-API inventories. It
+      # still cannot prove that no other `GovernancePolicy` instance exists in a
+      # process; the shipped builder's same-Arc identity test covers its concrete
+      # dispatcher/ingest/containment/resume composition.
+      #
+      # It runs a FIXTURE on every invocation before it touches the real tree:
+      # fifty-two planted violations that must be caught and six controls that
+      # must not be, including a keyring inside `#[cfg(test)]` and one named only in
+      # a comment. Three identifier-grep sweeps in this repository's history
+      # declared themselves complete and were wrong; a grep that has never been
+      # observed to fail is not evidence. Its compiler red also proves the
+      # crate-level unsafe-code prohibition; this job already installs the pinned
+      # Rust toolchain.
+      - name: Check no production path holds a governor keyring
+        run: bash tools/check-single-governor-key.sh
+
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Cache cargo home
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry/index/
+            ~/.cargo/registry/cache/
+            ~/.cargo/git/db/
+            ~/.cargo/git/checkouts/
+          key: cargo-home-sources-v1-${{ runner.os }}-${{ hashFiles('**/Cargo.lock') }}
+          restore-keys: |
+            cargo-home-sources-v1-${{ runner.os }}-
+
+      - name: Install Rust stable
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Build workspace
+        run: cargo build --workspace --all-targets
+
+  clippy:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Cache cargo home
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry/index/
+            ~/.cargo/registry/cache/
+            ~/.cargo/git/db/
+            ~/.cargo/git/checkouts/
+          key: cargo-home-sources-v1-${{ runner.os }}-${{ hashFiles('**/Cargo.lock') }}
+          restore-keys: |
+            cargo-home-sources-v1-${{ runner.os }}-
+
+      - name: Install Rust stable
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+
+      - name: Lint with clippy
+        run: cargo clippy --workspace --all-targets -- -D warnings
+
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Cache cargo home
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry/index/
+            ~/.cargo/registry/cache/
+            ~/.cargo/git/db/
+            ~/.cargo/git/checkouts/
+          key: cargo-home-sources-v1-${{ runner.os }}-${{ hashFiles('**/Cargo.lock') }}
+          restore-keys: |
+            cargo-home-sources-v1-${{ runner.os }}-
+
+      - name: Install Rust stable
+        uses: dtolnay/rust-toolchain@stable
+
+      # ingest::tests::generated_python_client_smoke_tests_live_platform_router
+      # shells out to `uv` to exercise the GENERATED python client in
+      # clients/python/ against a live platform router. Without uv on PATH the
+      # test failed `Os { code: 2, kind: NotFound }` on every CI run since the
+      # pipeline first executed, and it was the last remaining failure in this
+      # job. A smoke test for a shipped artifact that never runs in CI is not a
+      # gate, so the toolchain is installed rather than the test skipped.
+      - name: Install uv (python toolchain for the generated-client smoke test)
+        uses: astral-sh/setup-uv@v5
+
+      - name: Run tests (workspace, parallel)
+        run: cargo test --workspace --exclude swarm-runtime --exclude swarm-ingest-runtime
+
+      # The `ingest::tests` module mutates shared `SWARM_*_TEST_TOKEN` environment
+      # variables across its platform_api tests; the env race is
+      # cargo-test-thread-scoped, so the crates holding it run serially. Tracked as
+      # follow-up to scope the lock inside the affected tests instead of the whole
+      # crate.
+      #
+      # `swarm-ingest-runtime` IS ON THIS LINE BECAUSE `ingest::tests` IS. SPLIT-05
+      # moved `ingest/` out of `swarm-runtime`, and its 115 unit tests went with it
+      # -- so the module this workaround was written for is now in the new crate and
+      # the serial lane has to follow it. Leaving it in the parallel step above
+      # reintroduces the exact race this step exists to avoid, at roughly 3 runs in
+      # 5:
+      #
+      #   $ for i in 1 2 3 4 5; do cargo test -p swarm-ingest-runtime --lib; done
+      #   test result: FAILED. 113 passed; 2 failed
+      #   test result: ok.     115 passed; 0 failed
+      #   test result: FAILED. 114 passed; 1 failed
+      #   test result: ok.     115 passed; 0 failed
+      #   test result: FAILED. 114 passed; 1 failed
+      #
+      #   $ for i in 1 2 3 4 5; do cargo test -p swarm-ingest-runtime --lib -- --test-threads=1; done
+      #   test result: ok. 115 passed; 0 failed   (x5)
+      #
+      # `swarm-runtime` stays on the line too: nothing proved its remaining tests are
+      # parallel-safe, and this phase is not the place to find out.
+      - name: Run ingest and runtime tests (serial, env-var race workaround)
+        run: cargo test -p swarm-runtime -p swarm-ingest-runtime -- --test-threads=1
+
+      # FIXTURE-04. Test call sites, not the production config shape, keep the
+      # suite out of the working tree, so a NEW test can silently reintroduce
+      # drift. This step closes that mechanically.
+      #
+      # `if: always()` is load-bearing: without it a red test step skips this
+      # one, and the gate would be inert on exactly the runs most likely to
+      # leave the tree dirty.
+      #
+      # The four assertions moved to tools/check-worktree-clean.sh, byte for
+      # byte and comment for comment, so the proof-surfaces job can run the
+      # SAME four rather than a paraphrase. The history that makes two of them
+      # look redundant -- `git status` never reporting an empty directory, and
+      # the leaked store roots being gitignored so `--porcelain` went quiet --
+      # moved with them and is the reason neither is safe to delete.
+      - name: Assert the suite left the working tree clean
+        if: always()
+        run: bash tools/check-worktree-clean.sh "the test run"
+
+  # THE SOLVER LANE, WHICH NO JOB ABOVE COMPILES.
+  #
+  # `swarm-runtime` and `swarm-evolution` both declare an optional `z3` feature
+  # (`z3 = ["dep:z3"]`). Every step above builds with default features, so
+  # everything under `#[cfg(feature = "z3")]` -- which is the ENTIRE real solver
+  # implementation, `evaluate_custom_z3_invariant_impl` in
+  # `crates/swarm-runtime/src/evolution/formal_safety.rs`, plus the three tests
+  # that exercise it -- was never compiled, never linted and never run anywhere in
+  # this pipeline. `grep -c z3 .github/workflows/ci.yml` was 0.
+  #
+  # That is the same shape as the python-client smoke test in the `test` job
+  # above: a lane that exists in the repository and is executed by nothing. It is
+  # worse here, because the code it covers is what decides whether an evolved
+  # detector is formally safe.
+  #
+  # SCOPE. This job compiles, lints and RUNS the feature. It is not a
+  # type-check-only lane: `cargo test --features z3` below executes
+  # `z3_custom_invariant_proves_unsat_and_persists_proof` and
+  # `z3_proof_persists_machine_readable_counterexample`, so the solver is
+  # exercised end to end and not merely proved to parse.
+  #
+  # PROVISIONING. `z3 = { version = "0.20", features = ["gh-release"] }`, so
+  # `z3-sys`'s build script DOWNLOADS a prebuilt z3 from GitHub releases rather
+  # than needing libz3-dev or a source build. Measured in this worktree: a cold
+  # `cargo check -p swarm-runtime --features z3 --all-targets` finished in 58s and
+  # the test run in 1m06s. The download is a network fetch at build time; it is
+  # not preserved: this lane restores registry/git sources only, then uses a cold,
+  # uncached target directory and downloads the solver again. If GitHub releases
+  # ever becomes unreachable this job fails loudly, which is the correct failure
+  # -- silently not compiling the solver is what this job exists to end.
+  solver-z3:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Cache cargo home
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry/index/
+            ~/.cargo/registry/cache/
+            ~/.cargo/git/db/
+            ~/.cargo/git/checkouts/
+          key: cargo-home-sources-v1-${{ runner.os }}-${{ hashFiles('**/Cargo.lock') }}
+          restore-keys: |
+            cargo-home-sources-v1-${{ runner.os }}-
+
+      - name: Install Rust stable
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+
+      # `--all-targets` so the `#[cfg(feature = "z3")]` TESTS are linted too, not
+      # just the library. Without it the three z3 tests stay unlinted even here.
+      - name: Lint the solver lane with clippy
+        run: >
+          cargo clippy -p swarm-runtime -p swarm-evolution
+          --features swarm-runtime/z3,swarm-evolution/z3
+          --all-targets -- -D warnings
+
+      # Serial for the same reason the sibling `test` job runs swarm-runtime
+      # serially: nothing has proved its tests are parallel-safe.
+      - name: Run the solver lane
+        run: cargo test -p swarm-runtime --features z3 -- --test-threads=1
+
+      - name: Assert the solver lane left the working tree clean
+        if: always()
+        run: bash tools/check-worktree-clean.sh "the z3 solver lane"
+
+  fixture-freshness:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Cache cargo home
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry/index/
+            ~/.cargo/registry/cache/
+            ~/.cargo/git/db/
+            ~/.cargo/git/checkouts/
+          key: cargo-home-sources-v1-${{ runner.os }}-${{ hashFiles('**/Cargo.lock') }}
+          restore-keys: |
+            cargo-home-sources-v1-${{ runner.os }}-
+
+      - name: Install Rust stable
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Check detector experiment fixture freshness
+        run: bash tools/check-fixture-freshness.sh
+
+  platform-contract:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Cache cargo home
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry/index/
+            ~/.cargo/registry/cache/
+            ~/.cargo/git/db/
+            ~/.cargo/git/checkouts/
+          key: cargo-home-sources-v1-${{ runner.os }}-${{ hashFiles('**/Cargo.lock') }}
+          restore-keys: |
+            cargo-home-sources-v1-${{ runner.os }}-
+
+      - name: Install Rust stable
+        uses: dtolnay/rust-toolchain@stable
+
+      # tools/check-platform-openapi.sh validates the committed spec through
+      # `uvx --from openapi-spec-validator`, so it needs uv on PATH for the same
+      # reason 64cb1be installed it in the test job.
+      - name: Install uv (uvx runs the OpenAPI validator)
+        uses: astral-sh/setup-uv@v5
+
+      # Task #15. This script existed and no workflow ran it. Nothing else in
+      # the repo checks that docs/openapi/v2-platform-openapi.json is valid
+      # OpenAPI 3.1, or that it still matches what generate_platform_openapi
+      # emits -- and clients/python/ is GENERATED FROM THAT FILE, so a stale
+      # spec ships a wrong client while every other gate stays green.
+      #
+      # ITS OWN JOB, not a step appended to `test`. A step only runs when the
+      # preceding steps of its job succeeded, so putting it there means any red
+      # test masks a broken API contract. It is also the only job besides `test`
+      # that needs uv and outbound PyPI, which is cleaner isolated: when PyPI is
+      # having a day, exactly one job goes red.
+      - name: Check platform OpenAPI contract
+        run: bash tools/check-platform-openapi.sh
+
+  proof-surfaces:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Cache cargo home
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry/index/
+            ~/.cargo/registry/cache/
+            ~/.cargo/git/db/
+            ~/.cargo/git/checkouts/
+          key: cargo-home-sources-v1-${{ runner.os }}-${{ hashFiles('**/Cargo.lock') }}
+          restore-keys: |
+            cargo-home-sources-v1-${{ runner.os }}-
+
+      - name: Install Rust stable
+        uses: dtolnay/rust-toolchain@stable
+
+      # Task #15. python3 only; ubuntu-latest ships it and four already-wired
+      # check scripts rely on it. No services, no network.
+      #
+      # The tests this runs also run in the `test` job, so the CI minutes are
+      # NOT justified by the tests -- they are justified by the comparison
+      # against docs/benchmarks/stigmergic-feedback-baseline.json, which nothing
+      # else performs. behavioral_anomaly.rs asserts only that the sigma counts
+      # are ordered and non-zero; the published 3-sigma=2 / 2-sigma=4 /
+      # 1-sigma=13 were pinned nowhere until this step.
+      #
+      # NOT a step in `benchmark`: that job's hot-path step is followed by an
+      # `if: always()` artifact upload, and appending here would let a criterion
+      # regression mask a baseline regression. NOT in `test`: a red test would
+      # skip it.
+      - name: Check stigmergic feedback benchmark against its tracked baseline
+        run: bash tools/check-stigmergic-feedback-benchmark.sh
+
+      # `!cancelled()` rather than chaining: these two gates are independent, and
+      # a red stigmergic baseline must not hide an adversary-coverage regression.
+      #
+      # Its marginal value over the `test` job, which already runs both of its
+      # cargo test lines: generate_adversary_emulation_report has never executed
+      # in CI at all -- nothing else exercises that bin, its serialization, or
+      # its behaviour from the repo root -- and the published 23 techniques / 4
+      # detected / 19 partial / 0 not_covered / 100% were asserted nowhere.
+      - name: Check adversary emulation coverage against its tracked baseline
+        if: ${{ !cancelled() }}
+        run: bash tools/check-adversary-emulation-coverage.sh
+
+      # Same four assertions the test job carries, for the same reason: these
+      # gates run cargo test and a report generator, so their residue footprint
+      # has to be measured, not assumed. `if: always()` for the reason spelled
+      # out on the test job's copy.
+      - name: Assert the proof surfaces left the working tree clean
+        if: always()
+        run: bash tools/check-worktree-clean.sh "the proof-surface run"
+
+  jetstream:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Cache cargo home
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry/index/
+            ~/.cargo/registry/cache/
+            ~/.cargo/git/db/
+            ~/.cargo/git/checkouts/
+          key: cargo-home-sources-v1-${{ runner.os }}-${{ hashFiles('**/Cargo.lock') }}
+          restore-keys: |
+            cargo-home-sources-v1-${{ runner.os }}-
+
+      - name: Install Rust stable
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Run JetStream substrate suite
+        run: bash tools/with-nats-jetstream.sh cargo test -p swarm-pheromone --test jetstream --test multi_instance -- --ignored
+
+  benchmark:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Cache cargo home
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry/index/
+            ~/.cargo/registry/cache/
+            ~/.cargo/git/db/
+            ~/.cargo/git/checkouts/
+          key: cargo-home-sources-v1-${{ runner.os }}-${{ hashFiles('**/Cargo.lock') }}
+          restore-keys: |
+            cargo-home-sources-v1-${{ runner.os }}-
+
+      - name: Install Rust stable
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Run hot-path regression gate
+        env:
+          STS_HOT_PATH_BENCH_LOG: artifacts/benchmarks/hot-path-regression.log
+        run: bash tools/check-hot-path-regression.sh
+
+      - name: Upload benchmark regression log
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: hot-path-benchmark-${{ github.sha }}
+          path: artifacts/benchmarks/hot-path-regression.log
+          if-no-files-found: error
+
+  supply-chain:
+    runs-on: ubuntu-latest
+    env:
+      CARGO_DENY_VERSION: "0.19.4"
+      CARGO_AUDIT_VERSION: "0.22.0"
+      CARGO_CYCLONEDX_VERSION: "0.5.9"
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Cache cargo home
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry/index/
+            ~/.cargo/registry/cache/
+            ~/.cargo/git/db/
+            ~/.cargo/git/checkouts/
+          key: cargo-home-sources-v1-${{ runner.os }}-deny-${{ env.CARGO_DENY_VERSION }}-audit-${{ env.CARGO_AUDIT_VERSION }}-cyclonedx-${{ env.CARGO_CYCLONEDX_VERSION }}-${{ hashFiles('**/Cargo.lock') }}
+          restore-keys: |
+            cargo-home-sources-v1-${{ runner.os }}-deny-${{ env.CARGO_DENY_VERSION }}-audit-${{ env.CARGO_AUDIT_VERSION }}-cyclonedx-${{ env.CARGO_CYCLONEDX_VERSION }}-
+
+      - name: Install Rust stable
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Install cargo-deny
+        run: |
+          cargo install cargo-deny --version "${CARGO_DENY_VERSION}" --locked --force
+          cargo-deny --version
+
+      - name: Install cargo-audit
+        run: |
+          cargo install cargo-audit --version "${CARGO_AUDIT_VERSION}" --locked --force
+          cargo-audit --version
+
+      - name: Install cargo-cyclonedx
+        run: |
+          CYCLONEDX_INSTALL_ROOT="${RUNNER_TEMP}/cargo-cyclonedx-${CARGO_CYCLONEDX_VERSION}"
+          cargo install cargo-cyclonedx --version "${CARGO_CYCLONEDX_VERSION}" --locked --force --root "${CYCLONEDX_INSTALL_ROOT}"
+          CARGO_CYCLONEDX_BIN="${CYCLONEDX_INSTALL_ROOT}/bin/cargo-cyclonedx"
+          test "$("${CARGO_CYCLONEDX_BIN}" cyclonedx --version)" = "cargo-cyclonedx-cyclonedx ${CARGO_CYCLONEDX_VERSION}"
+          printf 'CARGO_CYCLONEDX_BIN=%s\n' "${CARGO_CYCLONEDX_BIN}" >>"${GITHUB_ENV}"
+
+      - name: Run supply-chain checks
+        run: bash tools/check-supply-chain.sh
