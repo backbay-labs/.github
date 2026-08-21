@@ -4,3 +4,14 @@
 # README.md for the exact record shapes.
 
 schema_version = 3
+
+[[bootstrap]]
+id = "ambush-pr-2-initial-phase-285-floor"
+repository_id = 1205258890
+pull_request = 2
+base_commit = "4de5f4588658e742efc38a873104e92f396d9d01"
+head_commit = "59515fd470f247ea16c1ae98102891d50d0228b3"
+policy_digest = "a5b01202ad03e1d43c42bd4be9cc7c39aa40cfe1830c183970d916ba655b6658"
+expires_at = "2026-08-29T00:00:00Z"
+reason = "Establish the first externally reviewed Phase 285 semantic floor."
+review = "https://github.com/backbay-labs/.github/pull/2"
