@@ -771,6 +771,10 @@ class AppRulesetTests(unittest.TestCase):
 
     def test_manifest_is_minimal_and_has_no_user_oauth(self) -> None:
         manifest = json.loads((PACKAGE_ROOT / "github-app-manifest.json").read_bytes())
+        self.assertEqual(
+            manifest["redirect_url"],
+            "https://ambush-external-assurance-production.up.railway.app/manifest-callback",
+        )
         self.assertEqual(manifest["default_events"], ["workflow_run"])
         self.assertFalse(manifest["public"])
         self.assertFalse(manifest["request_oauth_on_install"])

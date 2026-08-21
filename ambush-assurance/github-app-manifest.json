@@ -1,6 +1,7 @@
 {
   "name": "Backbay Ambush External Assurance",
   "url": "https://github.com/backbay-labs/.github",
+  "redirect_url": "https://ambush-external-assurance-production.up.railway.app/manifest-callback",
   "hook_attributes": {
     "url": "https://ambush-external-assurance-production.up.railway.app/webhook",
     "active": true

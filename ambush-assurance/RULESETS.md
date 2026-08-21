@@ -79,9 +79,10 @@ These are future authorized steps, not commands executed by this package:
    connecting a source or deploying the assurance image. Do not use
    `railway up`: a local/CLI deployment has no GitHub commit identity. The
    production environment must contain only this service and no volume.
-2. The manifest now names the reserved Railway public origin plus `/webhook`.
-   Register the private App and record the returned numeric App `id`, PEM, and
-   webhook secret. Install it only on `backbay-labs/ambush`.
+2. The manifest now names the reserved Railway public origin plus `/webhook`
+   and uses `/manifest-callback` on the same origin for the one-hour manifest
+   exchange. Register the private App and record the returned numeric App `id`,
+   PEM, and webhook secret. Install it only on `backbay-labs/ambush`.
 3. After the topology blocker is fixed and its exact bytes are pinned, render
    and review the G2-only ruleset from the exact activation commit. Create that
    App-pinned ruleset on `main` before deploying G2. This intentionally blocks
